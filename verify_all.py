@@ -319,9 +319,9 @@ def assert_api_endpoints() -> None:
 def assert_vercel_and_cloud_compat() -> None:
     print("=== 5. Testing Vercel Entrypoint, pymssql & Unconfigured Cloud Mode ===")
     import pymssql  # noqa: F401
-    from api.index import app as vercel_app
+    from app import app as fastapi_app
 
-    assert vercel_app is app
+    assert fastapi_app is app
 
     # Verify pymssql byte-tuple error decoding
     fake_err = pymssql.OperationalError(
@@ -330,7 +330,7 @@ def assert_vercel_and_cloud_compat() -> None:
     )
     decoded_msg = _format_sql_error(fake_err)
     assert "Lỗi ThanhTien không hợp lệ" in decoded_msg, decoded_msg
-    print("  [OK] api.index entrypoint + pymssql UTF-8 error decoding verified")
+    print("  [OK] app.py entrypoint + pymssql UTF-8 error decoding verified")
 
     # Verify cloud env resolution helpers
     saved_env = {
