@@ -820,9 +820,107 @@ kbd {
 
 .fk-ref {
   font-size: 11px;
-  color: var(--warning);
+  color: var(--warn);
   font-family: 'Cascadia Code', Consolas, monospace;
   margin-top: 2px;
+}
+
+/* Autocomplete IntelliSense Popup */
+.ac-popup {
+  position: fixed;
+  z-index: 200;
+  min-width: 280px;
+  max-width: 440px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  font-size: 12.5px;
+}
+
+.ac-list {
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.ac-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.ac-item:hover {
+  background: var(--bg-soft);
+}
+
+.ac-item.active {
+  background: rgba(59, 130, 246, 0.22);
+  color: var(--text);
+}
+
+.ac-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  min-width: 34px;
+  text-align: center;
+  font-family: 'Cascadia Code', Consolas, monospace;
+}
+
+.ac-badge-kw { background: rgba(168, 85, 247, 0.18); color: #c084fc; }
+.ac-badge-table { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
+.ac-badge-col { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
+.ac-badge-pk { background: rgba(245, 158, 11, 0.22); color: var(--warn); }
+.ac-badge-fk { background: rgba(56, 189, 248, 0.2); color: #38bdf8; }
+.ac-badge-type { background: rgba(236, 72, 153, 0.18); color: #f472b6; }
+.ac-badge-fn { background: rgba(20, 184, 166, 0.18); color: #2dd4bf; }
+
+html[data-theme="light"] .ac-badge-kw { color: #7e22ce; }
+html[data-theme="light"] .ac-badge-table { color: #1d4ed8; }
+html[data-theme="light"] .ac-badge-col { color: #15803d; }
+html[data-theme="light"] .ac-badge-fk { color: #0369a1; }
+html[data-theme="light"] .ac-badge-type { color: #be185d; }
+html[data-theme="light"] .ac-badge-fn { color: #0f766e; }
+
+.ac-label {
+  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ac-label mark {
+  background: transparent;
+  color: var(--primary);
+  font-weight: 800;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ac-detail {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 170px;
+}
+
+.ac-footer-hint {
+  border-top: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  padding: 4px 9px;
 }
 
 /* Toast */

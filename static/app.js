@@ -76,8 +76,11 @@ const els = {
   expectedCountBadge: document.getElementById("expectedCountBadge"),
   outStudent: document.getElementById("out-student"),
   outExpected: document.getElementById("out-expected"),
+  acPopup: document.getElementById("acPopup"),
   toast: document.getElementById("toast"),
 };
+
+let sqlAutocomplete = null;
 
 function showToast(msg) {
   els.toast.textContent = msg;
@@ -344,6 +347,7 @@ function selectQuestion(qId) {
   const savedCode = localStorage.getItem(codeStorageKey(exam.id, q.id));
   els.sqlEditor.value = savedCode ?? "";
   updateGutter();
+  if (sqlAutocomplete) sqlAutocomplete.close();
 
   // Reset result view when switching question
   els.resultPlaceholder.classList.remove("hidden");
@@ -670,6 +674,19 @@ function activateLeftTab(tabName) {
 
 /* Event Bindings */
 function bindEvents() {
+  if (window.UITSqlAutocomplete && els.acPopup) {
+    sqlAutocomplete = window.UITSqlAutocomplete.attach({
+      textarea: els.sqlEditor,
+      popup: els.acPopup,
+      getSchema: () => state.schemaCache[getCurrentExam()?.db_key]?.schema || [],
+      getQuestionType: () => getCurrentQuestion()?.type || null,
+      onAccept: () => {
+        saveCurrentCode();
+        updateGutter();
+      },
+    });
+  }
+
   els.themeToggleBtn.addEventListener("click", toggleTheme);
   els.timerToggleBtn.addEventListener("click", toggleTimer);
   els.timerResetBtn.addEventListener("click", resetTimer);
@@ -721,6 +738,7 @@ function bindEvents() {
     els.sqlEditor.value = "";
     saveCurrentCode();
     updateGutter();
+    if (sqlAutocomplete) sqlAutocomplete.close();
     els.sqlEditor.focus();
   });
 
@@ -734,15 +752,22 @@ function bindEvents() {
   });
 
   els.sqlEditor.addEventListener("keydown", (e) => {
-    if (e.key === "Tab") {
+    if (e.ctrlKey && e.shiftKey && e.key === "Enter") {
       e.preventDefault();
-      insertAtCursor("    ");
-    } else if (e.ctrlKey && e.shiftKey && e.key === "Enter") {
-      e.preventDefault();
+      if (sqlAutocomplete) sqlAutocomplete.close();
       gradeSubmission();
     } else if (e.ctrlKey && e.key === "Enter") {
       e.preventDefault();
+      if (sqlAutocomplete) sqlAutocomplete.close();
       runPreview();
+    } else if (e.ctrlKey && !e.altKey && (e.code === "Space" || e.key === " ")) {
+      e.preventDefault();
+      if (sqlAutocomplete) sqlAutocomplete.triggerManual();
+    } else if (sqlAutocomplete && sqlAutocomplete.handleKeyDown(e)) {
+      return;
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      insertAtCursor("    ");
     }
   });
 
