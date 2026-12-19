@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+import uuid
 from collections import Counter
 from typing import Any
 
@@ -31,6 +32,18 @@ _CLOUD_SETUP_MSG = (
     "SQL_SERVER_HOST, SQL_SERVER_DATABASE, SQL_SERVER_USER, SQL_SERVER_PASSWORD "
     "trong Vercel Project Settings (xem hướng dẫn DEPLOY_VERCEL.md)."
 )
+_DDL_TYPE_FAMILIES: dict[str, set[str]] = {
+    "char": {"char", "nchar", "varchar", "nvarchar"},
+    "nchar": {"char", "nchar", "varchar", "nvarchar"},
+    "varchar": {"char", "nchar", "varchar", "nvarchar"},
+    "nvarchar": {"char", "nchar", "varchar", "nvarchar"},
+    "smalldatetime": {"smalldatetime", "datetime", "datetime2", "date"},
+    "datetime": {"smalldatetime", "datetime", "datetime2", "date"},
+    "date": {"smalldatetime", "datetime", "datetime2", "date"},
+    "int": {"int", "smallint", "tinyint", "bigint"},
+    "float": {"float", "real", "decimal", "numeric"},
+    "money": {"money", "smallmoney", "decimal", "numeric", "float", "int", "bigint"},
+}
 
 
 def _canonical_cell(val: Any) -> Any:
@@ -121,8 +134,12 @@ def _execute_select_in_rollback(
     return columns, rows, truncated, duration_ms
 
 
-def run_preview_query(db_key: str, sql: str) -> dict[str, Any]:
-    """Run student SQL safely inside a rolled-back transaction for previewing results."""
+def run_preview_query(
+    db_key: str,
+    sql: str,
+    question_type: str | None = None,
+) -> dict[str, Any]:
+    """Run student SQL safely inside a rolled-back transaction (or DDL sandbox)."""
     dataset = DATASETS.get(db_key)
     if not dataset:
         return {"ok": False, "error": f"Không tìm thấy CSDL '{db_key}'."}
@@ -130,8 +147,9 @@ def run_preview_query(db_key: str, sql: str) -> dict[str, Any]:
     if (is_vercel_env() or is_cloud_mode()) and not is_cloud_configured():
         return {"ok": False, "error": _CLOUD_SETUP_MSG, "warnings": []}
 
+    is_ddl = question_type == "ddl"
     try:
-        cleaned_sql, warnings = sanitize_student_sql(sql)
+        cleaned_sql, warnings = sanitize_student_sql(sql, allow_create_db=is_ddl)
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "warnings": []}
 
@@ -141,6 +159,14 @@ def run_preview_query(db_key: str, sql: str) -> dict[str, Any]:
     vn_warn = _detect_unprefixed_vietnamese(cleaned_sql)
     if vn_warn:
         warnings.append(vn_warn)
+
+    if is_ddl:
+        try:
+            return _preview_ddl(dataset, cleaned_sql, warnings)
+        except DB_ERRORS as exc:
+            return {"ok": False, "error": _format_sql_error(exc), "warnings": warnings}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "warnings": warnings}
 
     try:
         columns, rows, truncated, duration_ms = _execute_select_in_rollback(
@@ -197,6 +223,7 @@ def grade_question(exam_id: str, question_id: str, sql: str) -> dict[str, Any]:
 
     dataset = DATASETS[exam["db_key"]]
     max_score = float(question["points"])
+    q_type = question["type"]
 
     if (is_vercel_env() or is_cloud_mode()) and not is_cloud_configured():
         return {
@@ -209,7 +236,9 @@ def grade_question(exam_id: str, question_id: str, sql: str) -> dict[str, Any]:
         }
 
     try:
-        cleaned_sql, warnings = sanitize_student_sql(sql)
+        cleaned_sql, warnings = sanitize_student_sql(
+            sql, allow_create_db=(q_type == "ddl")
+        )
     except ValueError as exc:
         return {
             "passed": False,
@@ -234,8 +263,9 @@ def grade_question(exam_id: str, question_id: str, sql: str) -> dict[str, Any]:
     if vn_warn:
         warnings.append(vn_warn)
 
-    q_type = question["type"]
     try:
+        if q_type == "ddl":
+            return _grade_ddl(dataset, question, cleaned_sql, warnings)
         if q_type == "select":
             return _grade_select(dataset, question, cleaned_sql, warnings)
         if q_type == "check":
@@ -398,7 +428,8 @@ def _snapshot_checks(
         return {
             (r[0] or "dbo", r[1], r[2])
             for r in cur.fetchall()
-            if allowed is None or (r[1] or "").upper() in allowed
+            if (r[0] or "dbo").lower() == "dbo"
+            and (allowed is None or (r[1] or "").upper() in allowed)
         }
     finally:
         cur.close()
@@ -556,6 +587,8 @@ def _snapshot_triggers(
         )
         triggers: dict[str, dict[str, Any]] = {}
         for trg_name, schema_name, table_name, event_desc in cur.fetchall():
+            if (schema_name or "dbo").lower() != "dbo":
+                continue
             if allowed is not None and (table_name or "").upper() not in allowed:
                 continue
             info = triggers.setdefault(
@@ -875,3 +908,495 @@ def _run_calc_or_validate_tests(
         }
     )
     return multi_ok
+
+
+def _fetch_raw_rows(conn: Any, sql: str) -> list[tuple[Any, ...]]:
+    """Execute a metadata query and return raw tuples, closing cursor before returning."""
+    cur = conn.cursor()
+    try:
+        cur.execute(sql)
+        return [tuple(r) for r in cur.fetchall()]
+    finally:
+        cur.close()
+
+
+def _parse_base_type(type_str: str) -> str:
+    """Extract normalized base SQL type name (e.g., 'nvarchar(50)' -> 'nvarchar')."""
+    return re.split(r"\s*\(", type_str.strip().lower(), maxsplit=1)[0].strip()
+
+
+def _create_ddl_sandbox(conn: Any) -> tuple[str, str]:
+    """Create an isolated temporary SQL user and schema for DDL grading/preview."""
+    token = uuid.uuid4().hex[:8]
+    schema_name = f"ddl_{token}"
+    user_name = f"ddl_u_{token}"
+    try:
+        _exec_and_drain(conn, f"CREATE USER [{user_name}] WITHOUT LOGIN")
+        _exec_and_drain(
+            conn, f"CREATE SCHEMA [{schema_name}] AUTHORIZATION [{user_name}]"
+        )
+        _exec_and_drain(
+            conn, f"ALTER USER [{user_name}] WITH DEFAULT_SCHEMA = [{schema_name}]"
+        )
+        _exec_and_drain(conn, f"GRANT CREATE TABLE TO [{user_name}]")
+        _exec_and_drain(
+            conn,
+            f"DENY SELECT, INSERT, UPDATE, DELETE, ALTER, REFERENCES ON SCHEMA::[dbo] TO [{user_name}]",
+        )
+        return schema_name, user_name
+    except Exception:
+        _cleanup_ddl_sandbox_on_conn(conn, schema_name, user_name)
+        raise
+
+
+def _cleanup_ddl_sandbox_on_conn(conn: Any, schema_name: str, user_name: str) -> None:
+    """Drop all objects inside a DDL sandbox schema, then the schema, then its owner user."""
+    fk_rows = _fetch_raw_rows(
+        conn,
+        f"""
+        SELECT OBJECT_NAME(parent_object_id), name
+        FROM sys.foreign_keys
+        WHERE schema_id = SCHEMA_ID('{schema_name}')
+        """,
+    )
+    for tbl, fk_name in fk_rows:
+        _exec_and_drain(
+            conn, f"ALTER TABLE [{schema_name}].[{tbl}] DROP CONSTRAINT [{fk_name}]"
+        )
+
+    non_tables = _fetch_raw_rows(
+        conn,
+        f"""
+        SELECT type, name
+        FROM sys.objects
+        WHERE schema_id = SCHEMA_ID('{schema_name}')
+          AND type IN ('V', 'P', 'FN', 'IF', 'TF')
+        """,
+    )
+    type_kw_map = {
+        "V": "VIEW",
+        "P": "PROCEDURE",
+        "FN": "FUNCTION",
+        "IF": "FUNCTION",
+        "TF": "FUNCTION",
+    }
+    for obj_type, obj_name in non_tables:
+        kw = type_kw_map.get((obj_type or "").strip().upper())
+        if kw:
+            _exec_and_drain(conn, f"DROP {kw} [{schema_name}].[{obj_name}]")
+
+    table_rows = _fetch_raw_rows(
+        conn,
+        f"SELECT name FROM sys.tables WHERE schema_id = SCHEMA_ID('{schema_name}')",
+    )
+    for (tbl,) in table_rows:
+        _exec_and_drain(conn, f"DROP TABLE [{schema_name}].[{tbl}]")
+
+    _exec_and_drain(
+        conn,
+        f"IF SCHEMA_ID('{schema_name}') IS NOT NULL DROP SCHEMA [{schema_name}]",
+    )
+    _exec_and_drain(
+        conn,
+        f"IF DATABASE_PRINCIPAL_ID('{user_name}') IS NOT NULL DROP USER [{user_name}]",
+    )
+
+
+def _cleanup_ddl_sandbox(
+    db_name: str,
+    conn: Any | None,
+    schema_name: str,
+    user_name: str,
+    impersonated: bool,
+) -> None:
+    """Safely revert impersonation (falling back to a fresh connection if needed) and drop sandbox."""
+    cleanup_conn: Any | None = None
+    target_conn = conn
+    try:
+        if impersonated and target_conn is not None:
+            try:
+                _exec_and_drain(target_conn, "REVERT")
+            except Exception:
+                target_conn = None
+
+        if target_conn is None:
+            cleanup_conn = get_connection(db_name, autocommit=True)
+            target_conn = cleanup_conn
+
+        try:
+            _cleanup_ddl_sandbox_on_conn(target_conn, schema_name, user_name)
+        except Exception:
+            if cleanup_conn is None:
+                cleanup_conn = get_connection(db_name, autocommit=True)
+                _cleanup_ddl_sandbox_on_conn(cleanup_conn, schema_name, user_name)
+            else:
+                raise
+    finally:
+        if cleanup_conn is not None:
+            try:
+                cleanup_conn.close()
+            except Exception:
+                pass
+
+
+def _preview_ddl(
+    dataset: Any,
+    cleaned_sql: str,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Run student DDL in an isolated temporary schema to preview table/PK/FK creation."""
+    start = time.perf_counter()
+    conn = get_connection(dataset.DB_NAME, autocommit=True)
+    schema_name = ""
+    user_name = ""
+    impersonated = False
+    try:
+        schema_name, user_name = _create_ddl_sandbox(conn)
+        _exec_and_drain(conn, f"EXECUTE AS USER = '{user_name}'")
+        impersonated = True
+        execute_batches(conn, cleaned_sql)
+        _exec_and_drain(conn, "REVERT")
+        impersonated = False
+
+        tbl_count = _fetch_scalar(
+            conn,
+            f"SELECT COUNT(*) FROM sys.tables WHERE schema_id = SCHEMA_ID('{schema_name}')",
+        ) or 0
+        pk_count = _fetch_scalar(
+            conn,
+            f"SELECT COUNT(*) FROM sys.key_constraints WHERE type = 'PK' AND schema_id = SCHEMA_ID('{schema_name}')",
+        ) or 0
+        fk_count = _fetch_scalar(
+            conn,
+            f"SELECT COUNT(*) FROM sys.foreign_keys WHERE schema_id = SCHEMA_ID('{schema_name}')",
+        ) or 0
+
+        duration_ms = round((time.perf_counter() - start) * 1000, 1)
+        return {
+            "ok": True,
+            "has_result_set": False,
+            "columns": [],
+            "rows": [],
+            "row_count": 0,
+            "truncated": False,
+            "duration_ms": duration_ms,
+            "warnings": warnings,
+            "message": (
+                f"Chạy thử DDL thành công trong vùng cách ly: đã tạo {tbl_count} bảng, "
+                f"{pk_count} khóa chính, {fk_count} khóa ngoại ({duration_ms} ms). "
+                "Hãy bấm 'Nộp & Chấm điểm' để chấm chi tiết từng bảng, cột và khóa!"
+            ),
+        }
+    finally:
+        try:
+            if schema_name and user_name:
+                _cleanup_ddl_sandbox(
+                    dataset.DB_NAME, conn, schema_name, user_name, impersonated
+                )
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _grade_ddl(
+    dataset: Any,
+    question: dict[str, Any],
+    cleaned_sql: str,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """Grade Câu 1 DDL statements (CREATE TABLE + PK + FK + seed check) inside an isolated schema."""
+    max_score = float(question["points"])
+    start = time.perf_counter()
+    conn = get_connection(dataset.DB_NAME, autocommit=True)
+    schema_name = ""
+    user_name = ""
+    impersonated = False
+
+    try:
+        schema_name, user_name = _create_ddl_sandbox(conn)
+
+        try:
+            _exec_and_drain(conn, f"EXECUTE AS USER = '{user_name}'")
+            impersonated = True
+            execute_batches(conn, cleaned_sql)
+            _exec_and_drain(conn, "REVERT")
+            impersonated = False
+        except DB_ERRORS as exc:
+            err_msg = _format_sql_error(exc)
+            duration_ms = round((time.perf_counter() - start) * 1000, 1)
+            return {
+                "passed": False,
+                "score": 0.0,
+                "max_score": max_score,
+                "duration_ms": duration_ms,
+                "message": "Lỗi cú pháp hoặc thực thi khi tạo bảng / ràng buộc.",
+                "sql_error": err_msg,
+                "warnings": warnings,
+                "test_cases": [
+                    {
+                        "name": "Thực thi lệnh tạo bảng & ràng buộc không lỗi",
+                        "passed": False,
+                        "detail": err_msg,
+                    }
+                ],
+            }
+
+        test_cases: list[dict[str, Any]] = [
+            {
+                "name": "Thực thi lệnh tạo bảng & ràng buộc không lỗi",
+                "passed": True,
+            }
+        ]
+
+        # TC2: All expected tables exist
+        tbl_rows = _fetch_raw_rows(
+            conn,
+            f"SELECT name FROM sys.tables WHERE schema_id = SCHEMA_ID('{schema_name}')",
+        )
+        actual_tables: dict[str, str] = {r[0].upper(): r[0] for r in tbl_rows}
+        expected_table_names = [m["table"] for m in dataset.SCHEMA_META]
+        missing_tables = [t for t in expected_table_names if t.upper() not in actual_tables]
+        tc2_ok = len(missing_tables) == 0
+        test_cases.append(
+            {
+                "name": f"Tạo đủ {len(expected_table_names)} bảng theo lược đồ",
+                "passed": tc2_ok,
+                "detail": (
+                    None
+                    if tc2_ok
+                    else f"Còn thiếu {len(missing_tables)} bảng: {', '.join(missing_tables)}."
+                ),
+            }
+        )
+
+        # TC3: All columns & compatible SQL Server types
+        col_rows = _fetch_raw_rows(
+            conn,
+            f"""
+            SELECT t.name AS table_name,
+                   c.name AS col_name,
+                   TYPE_NAME(c.user_type_id) AS type_name
+            FROM sys.tables t
+            JOIN sys.columns c ON t.object_id = c.object_id
+            WHERE t.schema_id = SCHEMA_ID('{schema_name}')
+            ORDER BY t.name, c.column_id
+            """,
+        )
+        actual_cols: dict[str, dict[str, str]] = {}
+        for tbl_name, col_name, type_name in col_rows:
+            actual_cols.setdefault(tbl_name.upper(), {})[col_name.upper()] = (
+                type_name or ""
+            ).lower()
+
+        missing_cols: list[str] = []
+        wrong_types: list[str] = []
+        unicode_warn = False
+        for tbl_meta in dataset.SCHEMA_META:
+            tbl_upper = tbl_meta["table"].upper()
+            if tbl_upper not in actual_cols:
+                continue
+            tbl_actual_cols = actual_cols[tbl_upper]
+            for col_meta in tbl_meta["columns"]:
+                col_name = col_meta["name"]
+                col_upper = col_name.upper()
+                if col_upper not in tbl_actual_cols:
+                    missing_cols.append(f"{tbl_meta['table']}.{col_name}")
+                    continue
+                actual_t = tbl_actual_cols[col_upper]
+                exp_base = _parse_base_type(col_meta["type"])
+                allowed = _DDL_TYPE_FAMILIES.get(exp_base, {exp_base})
+                if actual_t not in allowed:
+                    wrong_types.append(
+                        f"{tbl_meta['table']}.{col_name} (đang dùng {actual_t}, cần {col_meta['type']})"
+                    )
+                elif exp_base == "nvarchar" and actual_t in {"char", "varchar"}:
+                    unicode_warn = True
+
+        if unicode_warn:
+            warnings.append(
+                "Một số cột tiếng Việt đang dùng char/varchar thay vì nvarchar (nên dùng nvarchar để không mất dấu tiếng Việt)."
+            )
+
+        tc3_parts: list[str] = []
+        if not tc2_ok:
+            tc3_parts.append(f"Chưa kiểm tra cột của bảng thiếu ({', '.join(missing_tables)})")
+        if missing_cols:
+            tc3_parts.append(f"Thiếu cột: {', '.join(missing_cols)}")
+        if wrong_types:
+            tc3_parts.append(f"Sai kiểu dữ liệu: {', '.join(wrong_types)}")
+
+        tc3_ok = tc2_ok and not missing_cols and not wrong_types
+        test_cases.append(
+            {
+                "name": "Đủ thuộc tính và kiểu dữ liệu tương thích cho các bảng",
+                "passed": tc3_ok,
+                "detail": "; ".join(tc3_parts) if tc3_parts else None,
+            }
+        )
+
+        # TC4: Primary keys (single + composite)
+        pk_rows = _fetch_raw_rows(
+            conn,
+            f"""
+            SELECT t.name AS table_name,
+                   c.name AS col_name
+            FROM sys.key_constraints kc
+            JOIN sys.tables t ON kc.parent_object_id = t.object_id
+            JOIN sys.index_columns ic
+              ON kc.parent_object_id = ic.object_id AND kc.unique_index_id = ic.index_id
+            JOIN sys.columns c
+              ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+            WHERE kc.type = 'PK'
+              AND t.schema_id = SCHEMA_ID('{schema_name}')
+            """,
+        )
+        actual_pks: dict[str, set[str]] = {}
+        for tbl_name, col_name in pk_rows:
+            actual_pks.setdefault(tbl_name.upper(), set()).add(col_name.upper())
+
+        pk_errors: list[str] = []
+        for tbl_meta in dataset.SCHEMA_META:
+            tbl_name = tbl_meta["table"]
+            exp_pk_cols = [c["name"] for c in tbl_meta["columns"] if c["pk"]]
+            exp_pk_set = {c.upper() for c in exp_pk_cols}
+            if tbl_name.upper() not in actual_tables:
+                pk_errors.append(f"{tbl_name} (chưa có bảng)")
+                continue
+            act_pk_set = actual_pks.get(tbl_name.upper(), set())
+            if act_pk_set != exp_pk_set:
+                exp_disp = ", ".join(exp_pk_cols)
+                if not act_pk_set:
+                    pk_errors.append(f"{tbl_name} (thiếu PK ({exp_disp}))")
+                else:
+                    pk_errors.append(
+                        f"{tbl_name} (đang là ({', '.join(sorted(act_pk_set))}), cần ({exp_disp}))"
+                    )
+
+        tc4_ok = len(pk_errors) == 0
+        test_cases.append(
+            {
+                "name": f"Khai báo đúng khóa chính (PRIMARY KEY) cho cả {len(expected_table_names)} bảng",
+                "passed": tc4_ok,
+                "detail": "; ".join(pk_errors) if pk_errors else None,
+            }
+        )
+
+        # TC5: Foreign keys
+        fk_rows = _fetch_raw_rows(
+            conn,
+            f"""
+            SELECT pt.name AS parent_table,
+                   pc.name AS parent_col,
+                   rt.name AS ref_table,
+                   rc.name AS ref_col
+            FROM sys.foreign_keys fk
+            JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+            JOIN sys.tables pt ON fkc.parent_object_id = pt.object_id
+            JOIN sys.columns pc
+              ON fkc.parent_object_id = pc.object_id AND fkc.parent_column_id = pc.column_id
+            JOIN sys.tables rt ON fkc.referenced_object_id = rt.object_id
+            JOIN sys.columns rc
+              ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id
+            WHERE pt.schema_id = SCHEMA_ID('{schema_name}')
+              AND rt.schema_id = SCHEMA_ID('{schema_name}')
+            """,
+        )
+        actual_fks = {
+            (r[0].upper(), r[1].upper(), r[2].upper(), r[3].upper()) for r in fk_rows
+        }
+        expected_fk_count = 0
+        missing_fks: list[str] = []
+        for tbl_meta in dataset.SCHEMA_META:
+            for col_meta in tbl_meta["columns"]:
+                fk_spec = col_meta.get("fk")
+                if not fk_spec:
+                    continue
+                expected_fk_count += 1
+                m = re.match(
+                    r"^([A-Za-z0-9_]+)\(([A-Za-z0-9_]+)\)$", fk_spec.strip()
+                )
+                if not m:
+                    continue
+                ref_tbl, ref_col = m.group(1), m.group(2)
+                key = (
+                    tbl_meta["table"].upper(),
+                    col_meta["name"].upper(),
+                    ref_tbl.upper(),
+                    ref_col.upper(),
+                )
+                if key not in actual_fks:
+                    missing_fks.append(
+                        f"{tbl_meta['table']}({col_meta['name']}) -> {fk_spec}"
+                    )
+
+        tc5_ok = len(missing_fks) == 0
+        test_cases.append(
+            {
+                "name": f"Khai báo đầy đủ {expected_fk_count} khóa ngoại (FOREIGN KEY)",
+                "passed": tc5_ok,
+                "detail": (
+                    f"Thiếu khóa ngoại: {'; '.join(missing_fks)}"
+                    if missing_fks
+                    else None
+                ),
+            }
+        )
+
+        # TC6: Behavioral seed test inside sandbox
+        tc6_ok = False
+        tc6_detail: str | None = None
+        if tc2_ok and tc3_ok:
+            try:
+                _exec_and_drain(conn, f"EXECUTE AS USER = '{user_name}'")
+                impersonated = True
+                _exec_and_drain(conn, "SET DATEFORMAT ymd;")
+                execute_batches(conn, dataset.SEED_SQL)
+                _exec_and_drain(conn, "REVERT")
+                impersonated = False
+                tc6_ok = True
+            except DB_ERRORS as exc:
+                tc6_ok = False
+                tc6_detail = (
+                    "Không chèn được dữ liệu mẫu vào các bảng vừa tạo "
+                    "(kiểm tra độ dài chuỗi, kiểu số/ngày, hoặc NULL/NOT NULL): "
+                    f"{_format_sql_error(exc)}"
+                )
+        else:
+            tc6_detail = "Cần tạo đủ bảng và cột hợp lệ trước khi chèn thử dữ liệu mẫu."
+
+        test_cases.append(
+            {
+                "name": "Chèn thử dữ liệu mẫu vào hệ thống bảng vừa tạo",
+                "passed": tc6_ok,
+                "detail": tc6_detail,
+            }
+        )
+
+        all_passed = all(tc["passed"] for tc in test_cases)
+        duration_ms = round((time.perf_counter() - start) * 1000, 1)
+        return {
+            "passed": all_passed,
+            "score": max_score if all_passed else 0.0,
+            "max_score": max_score,
+            "duration_ms": duration_ms,
+            "message": (
+                f"Tuyệt vời! Bạn đã tạo đủ {len(expected_table_names)} bảng, khóa chính, khóa ngoại và dữ liệu mẫu chạy chuẩn ({duration_ms} ms)."
+                if all_passed
+                else "Bài tạo bảng & khóa chưa đạt hết các tiêu chí kiểm tra bên dưới."
+            ),
+            "warnings": warnings,
+            "test_cases": test_cases,
+        }
+    finally:
+        try:
+            if schema_name and user_name:
+                _cleanup_ddl_sandbox(
+                    dataset.DB_NAME, conn, schema_name, user_name, impersonated
+                )
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass

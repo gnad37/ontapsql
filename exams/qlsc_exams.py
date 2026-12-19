@@ -1,5 +1,17 @@
 """Exams 201 and 202 for UIT_PRACTICE_QLSC."""
 
+from datasets.qlsc import DDL_SQL
+
+_CAU_1_QLSC = {
+    "id": "1",
+    "label": "Câu 1",
+    "points": 3.0,
+    "type": "ddl",
+    "prompt": "Tạo cơ sở dữ liệu tên “QLSC” bao gồm các quan hệ như bảng thuộc tính (xem tab Lược đồ). Khai báo đầy đủ khóa chính (PRIMARY KEY) và khóa ngoại (FOREIGN KEY) giữa các bảng.",
+    "hint": "Tạo bảng cha trước, bảng con sau (KHACHHANG, KYTHUATVIEN, PHUTUNG -> PHIEUSUACHUA -> HOADONSC -> CHITIETHDSC), hoặc tạo cả 6 bảng rồi dùng ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY. Bảng CHITIETHDSC có khóa chính phức hợp: PRIMARY KEY (MaHDSC, MaPT). Bạn có thể viết kèm CREATE DATABASE QLSC và USE QLSC bình thường.",
+    "solution": DDL_SQL.strip(),
+}
+
 EXAMS_QLSC = [
     {
         "id": "qlsc_201",
@@ -9,6 +21,7 @@ EXAMS_QLSC = [
         "db_key": "qlsc",
         "duration_minutes": 75,
         "questions": [
+            dict(_CAU_1_QLSC),
             {
                 "id": "2.1",
                 "label": "Câu 2.1",
@@ -241,6 +254,7 @@ EXAMS_QLSC = [
         "db_key": "qlsc",
         "duration_minutes": 75,
         "questions": [
+            dict(_CAU_1_QLSC),
             {
                 "id": "2.1",
                 "label": "Câu 2.1",

@@ -26,7 +26,7 @@
     <div class="topbar-right">
       <div class="score-pill" title="Tổng điểm các câu đã đạt trong đề hiện tại">
         <span>Điểm đề:</span>
-        <strong id="examScoreValue">0.0 / 7.0</strong>
+        <strong id="examScoreValue">0.0 / 10.0</strong>
       </div>
 
       <div class="timer-pill">
@@ -71,6 +71,7 @@
           <p class="question-prompt" id="qPrompt"></p>
 
           <div class="helper-actions">
+            <button class="btn btn-soft hidden" id="openSchemaTabBtn">📋 Xem bảng Lược đồ</button>
             <button class="btn btn-soft" id="toggleHintBtn">💡 Xem gợi ý</button>
             <button class="btn btn-soft" id="toggleSolutionBtn">📖 Xem đáp án mẫu</button>
           </div>
@@ -127,6 +128,7 @@
         <div class="editor-toolbar">
           <div class="snippet-bar">
             <span class="snippet-label">Mẫu nhanh:</span>
+            <button class="chip-btn" data-snippet="create_table">CREATE TABLE</button>
             <button class="chip-btn" data-snippet="check">CHECK</button>
             <button class="chip-btn" data-snippet="trigger">TRIGGER</button>
             <button class="chip-btn" data-snippet="not_exists">NOT EXISTS</button>

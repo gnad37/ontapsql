@@ -7,8 +7,9 @@ import sys
 from fastapi.testclient import TestClient
 
 from app import app, init_all_practice_databases
+from datasets import DATASETS
 from db import get_connection, is_cloud_configured, is_cloud_mode, resolve_database_name
-from exams import ALL_EXAMS
+from exams import ALL_EXAMS, get_question
 from grader import _format_sql_error, grade_question, run_preview_query
 
 PERSONAL_DBS = [
@@ -44,8 +45,25 @@ def snapshot_personal_dbs() -> dict[str, tuple]:
     return snap
 
 
-def assert_all_48_pass() -> None:
-    print("=== 1. Testing ALL 48 Reference Solutions (6 exams x 8 questions) ===")
+def assert_no_leaked_ddl_sandboxes() -> None:
+    """Ensure zero ddl_* schemas or ddl_u_* users remain in any practice DB."""
+    for ds in DATASETS.values():
+        conn = get_connection(ds.DB_NAME, autocommit=True)
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT name FROM sys.schemas WHERE name LIKE 'ddl_%'")
+            schemas = [r[0] for r in cur.fetchall()]
+            cur.execute("SELECT name FROM sys.database_principals WHERE name LIKE 'ddl_u_%'")
+            users = [r[0] for r in cur.fetchall()]
+            cur.close()
+        finally:
+            conn.close()
+        assert not schemas, f"Leaked ddl_* schemas in {ds.DB_NAME}: {schemas}"
+        assert not users, f"Leaked ddl_u_* users in {ds.DB_NAME}: {users}"
+
+
+def assert_all_54_pass() -> None:
+    print("=== 1. Testing ALL 54 Reference Solutions (6 exams x 9 questions) ===")
     total_q = 0
     for exam in ALL_EXAMS:
         exam_score = 0.0
@@ -70,9 +88,10 @@ def assert_all_48_pass() -> None:
                     f"  [PASS] {exam['id']} {q['id']} ({q['type']}, {res['score']} pts) -> {len(res['test_cases'])} checks"
                 )
             exam_score += res["score"]
-        assert abs(exam_score - 7.0) < 1e-6, f"{exam['id']} score = {exam_score}"
-        print(f"  => {exam['id']} TOTAL SCORE: {exam_score:.1f} / 7.0\n")
-    assert total_q == 48, f"Expected 48 questions, got {total_q}"
+        assert abs(exam_score - 10.0) < 1e-6, f"{exam['id']} score = {exam_score}"
+        print(f"  => {exam['id']} TOTAL SCORE: {exam_score:.1f} / 10.0\n")
+    assert total_q == 54, f"Expected 54 questions, got {total_q}"
+    assert_no_leaked_ddl_sandboxes()
 
 
 def assert_validation_style_triggers_pass() -> None:
@@ -269,7 +288,7 @@ def assert_negative_regressions() -> None:
     print("  [OK] Caught missing ISNULL(..., 0) on DELETE trigger")
 
     # 3.10 Stripping USE QLSC safely
-    use_sql = "USE QLSC\nGO\n" + ALL_EXAMS[4]["questions"][3]["solution"]
+    use_sql = "USE QLSC\nGO\n" + get_question("qlsc_201", "3.1")["solution"]
     r = grade_question("qlsc_201", "3.1", use_sql)
     assert r["passed"] and r["warnings"], r
     print("  [OK] Safely stripped 'USE QLSC' and graded against UIT_PRACTICE_QLSC")
@@ -282,7 +301,97 @@ def assert_negative_regressions() -> None:
     # 3.12 Unprefixed Vietnamese string warning
     p = run_preview_query("qlpt", "SELECT * FROM PHIEUTINHTIEN WHERE TinhTrangTT = 'Đã thanh toán'")
     assert p["ok"] and any("tiền tố N" in w for w in p["warnings"]), p
-    print("  [OK] Warned on unprefixed Vietnamese string literal\n")
+    print("  [OK] Warned on unprefixed Vietnamese string literal")
+
+    # 3.13 Câu 1 DDL negative & security regressions
+    qlpt_ddl = DATASETS["qlpt"].DDL_SQL
+    qlkb_ddl = DATASETS["qlkb"].DDL_SQL
+
+    # Missing table (CHITIETTTDV)
+    missing_tbl_ddl = qlpt_ddl.split("CREATE TABLE CHITIETTTDV")[0]
+    r = grade_question("qlpt_101", "1", missing_tbl_ddl)
+    assert not r["passed"] and any(
+        "CHITIETTTDV" in (tc.get("detail") or "") for tc in r["test_cases"]
+    ), r
+    print("  [OK] Câu 1 caught missing table CHITIETTTDV")
+
+    # Missing column (CCCD in CUDAN)
+    missing_col_ddl = qlpt_ddl.replace("    CCCD nvarchar(12) NULL,\n", "")
+    r = grade_question("qlpt_101", "1", missing_col_ddl)
+    assert not r["passed"] and any(
+        "CUDAN.CCCD" in (tc.get("detail") or "") for tc in r["test_cases"]
+    ), r
+    print("  [OK] Câu 1 caught missing column CUDAN.CCCD")
+
+    # Incompatible column type (DienTich varchar(10), BHYTChiTra int)
+    wrong_type_qlpt = qlpt_ddl.replace("DienTich float NULL", "DienTich varchar(10) NULL")
+    r = grade_question("qlpt_101", "1", wrong_type_qlpt)
+    assert not r["passed"] and any(
+        "PHONGTRO.DienTich" in (tc.get("detail") or "") for tc in r["test_cases"]
+    ), r
+    wrong_type_qlkb = qlkb_ddl.replace("BHYTChiTra float NULL", "BHYTChiTra int NULL")
+    r = grade_question("qlkb_301", "1", wrong_type_qlkb)
+    assert not r["passed"] and any(
+        "BHYTChiTra" in (tc.get("detail") or "") for tc in r["test_cases"]
+    ), r
+    print("  [OK] Câu 1 caught incompatible data types (varchar/int vs float)")
+
+    # Wrong composite PK on CHITIETTTDV
+    bad_pk_ddl = qlpt_ddl.replace(
+        "CONSTRAINT PK_CHITIETTTDV PRIMARY KEY (MaPTT, MADV)",
+        "CONSTRAINT PK_CHITIETTTDV PRIMARY KEY (MaPTT)",
+    )
+    r = grade_question("qlpt_101", "1", bad_pk_ddl)
+    assert not r["passed"] and any(
+        "CHITIETTTDV" in (tc.get("detail") or "") for tc in r["test_cases"]
+    ), r
+    print("  [OK] Câu 1 caught wrong composite PK on CHITIETTTDV")
+
+    # Missing FK on HOPDONG
+    missing_fk_ddl = qlpt_ddl.replace(
+        "    CONSTRAINT FK_HOPDONG_PHONGTRO FOREIGN KEY (MaPT) REFERENCES PHONGTRO(MaPT)\n",
+        "",
+    )
+    r = grade_question("qlpt_101", "1", missing_fk_ddl)
+    assert not r["passed"] and any(
+        "HOPDONG(MaPT) -> PHONGTRO(MaPT)" in (tc.get("detail") or "")
+        for tc in r["test_cases"]
+    ), r
+    print("  [OK] Câu 1 caught missing FK HOPDONG(MaPT) -> PHONGTRO(MaPT)")
+
+    # Column width too small -> fails TC6 behavioral seed test
+    tiny_col_ddl = qlpt_ddl.replace("MaPT char(5)", "MaPT char(2)")
+    r = grade_question("qlpt_101", "1", tiny_col_ddl)
+    assert not r["passed"]
+    assert not r["test_cases"][-1]["passed"], r
+    print("  [OK] Câu 1 caught column width too small via behavioral seed test")
+
+    # Student-style script with CREATE DATABASE / USE / SET DATEFORMAT dmy / dbo. prefix -> PASS
+    student_ddl = (
+        "CREATE DATABASE QLPT\nGO\nUSE QLPT\nGO\nSET DATEFORMAT dmy\nGO\n"
+        + qlpt_ddl.replace("CREATE TABLE PHONGTRO", "CREATE TABLE dbo.PHONGTRO")
+    )
+    r = grade_question("qlpt_101", "1", student_ddl)
+    assert r["passed"] and r["score"] == 3.0 and len(r["warnings"]) >= 3, r
+    print("  [OK] Câu 1 stripped CREATE DATABASE / USE / dbo. and passed with 3.0 pts")
+
+    # Syntax error DDL -> fail cleanly and leak zero sandboxes
+    r = grade_question("qlpt_101", "1", "CREATE TABLE BROKEN (((")
+    assert not r["passed"] and r.get("sql_error"), r
+    print("  [OK] Câu 1 syntax error handled cleanly without leaking sandbox")
+
+    # Security blocks inside DDL
+    for evil in (
+        "REVERT; SELECT * FROM PHONGTRO;",
+        "EXECUTE AS USER = 'dbo'; SELECT * FROM PHONGTRO;",
+        "CREATE DATABASE QLPT; DROP DATABASE master;",
+    ):
+        r = grade_question("qlpt_101", "1", evil)
+        assert not r["passed"] and "không được phép" in r["message"], (evil, r)
+    print("  [OK] Câu 1 security blocks (REVERT, EXECUTE AS, DROP DATABASE) verified")
+
+    assert_no_leaked_ddl_sandboxes()
+    print("  [OK] Verified zero leaked ddl_* schemas or ddl_u_* users!\n")
 
 
 def assert_api_endpoints() -> None:
@@ -301,12 +410,23 @@ def assert_api_endpoints() -> None:
         ).json()
         assert run_resp["ok"] and run_resp["row_count"] == 6, run_resp
 
+        run_ddl_resp = client.post(
+            "/api/run",
+            json={
+                "db_key": "qlpt",
+                "question_type": "ddl",
+                "sql": DATASETS["qlpt"].DDL_SQL,
+            },
+        ).json()
+        assert run_ddl_resp["ok"] and "6 bảng" in run_ddl_resp["message"], run_ddl_resp
+        assert_no_leaked_ddl_sandboxes()
+
         grade_resp = client.post(
             "/api/grade",
             json={
                 "exam_id": "qlpt_101",
                 "question_id": "3.1",
-                "sql": ALL_EXAMS[0]["questions"][3]["solution"],
+                "sql": get_question("qlpt_101", "3.1")["solution"],
             },
         ).json()
         assert grade_resp["passed"] and grade_resp["score"] == 1.0, grade_resp
@@ -357,6 +477,7 @@ def assert_vercel_and_cloud_compat() -> None:
 
             ex = client.get("/api/exams").json()
             assert len(ex["exams"]) == 6
+            assert all(e["total_points"] == 10.0 and len(e["questions"]) == 9 for e in ex["exams"]), ex
 
             sc = client.get("/api/schema/qlpt").json()
             assert sc["db_not_configured"] is True and len(sc["schema"]) == 6, sc
@@ -393,7 +514,7 @@ def main() -> int:
     before_personal = snapshot_personal_dbs()
     init_all_practice_databases()
 
-    assert_all_48_pass()
+    assert_all_54_pass()
     assert_validation_style_triggers_pass()
     assert_negative_regressions()
     assert_api_endpoints()

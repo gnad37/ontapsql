@@ -1,6 +1,7 @@
 /* UIT SQL Judge Frontend Controller */
 
 const SNIPPETS = {
+  create_table: `CREATE TABLE TenBang (\n    MaKhoa char(5) NOT NULL PRIMARY KEY,\n    TenCot nvarchar(50) NULL,\n    MaThamChieu char(5) NULL,\n    CONSTRAINT FK_TenBang_BangCha FOREIGN KEY (MaThamChieu) REFERENCES BangCha(MaCha)\n);`,
   check: `ALTER TABLE Ten_Bang\nADD CONSTRAINT CK_TenRangBuoc CHECK (...);`,
   trigger: `CREATE TRIGGER TRG_Ten\nON Ten_Bang\nFOR INSERT\nAS\nBEGIN\n    -- Viết câu lệnh xử lý tại đây\nEND;`,
   not_exists: `SELECT DISTINCT ...\nFROM BangChinh a\nWHERE ...\n  AND NOT EXISTS (\n      SELECT 1\n      FROM BangPhu b\n      WHERE b.Khoa = a.Khoa\n        AND ...\n  );`,
@@ -36,6 +37,7 @@ const els = {
   qTypeBadge: document.getElementById("qTypeBadge"),
   qPointBadge: document.getElementById("qPointBadge"),
   qPrompt: document.getElementById("qPrompt"),
+  openSchemaTabBtn: document.getElementById("openSchemaTabBtn"),
   toggleHintBtn: document.getElementById("toggleHintBtn"),
   toggleSolutionBtn: document.getElementById("toggleSolutionBtn"),
   hintBox: document.getElementById("hintBox"),
@@ -321,13 +323,21 @@ function selectQuestion(qId) {
   renderQuestionStrip();
 
   els.qTitle.textContent = q.label;
-  const typeLabel = q.type === "check" ? "CHECK" : q.type === "trigger" ? "TRIGGER" : "TRUY VẤN (SELECT)";
+  const typeLabel =
+    q.type === "ddl"
+      ? "TẠO BẢNG (DDL)"
+      : q.type === "check"
+        ? "CHECK"
+        : q.type === "trigger"
+          ? "TRIGGER"
+          : "TRUY VẤN (SELECT)";
   els.qTypeBadge.textContent = typeLabel;
   els.qPointBadge.textContent = `${q.points} điểm`;
   els.qPrompt.textContent = q.prompt;
   els.qHint.textContent = q.hint;
   els.qSolution.textContent = q.solution;
 
+  els.openSchemaTabBtn.classList.toggle("hidden", q.type !== "ddl");
   els.hintBox.classList.add("hidden");
   els.solutionBox.classList.add("hidden");
 
@@ -379,7 +389,9 @@ function renderSchema(data) {
       tdCol.innerHTML = `<span class="clickable-ident" data-insert="${col.name}">${col.name}</span>${tags}`;
 
       const tdDesc = document.createElement("td");
-      tdDesc.textContent = col.desc;
+      tdDesc.innerHTML =
+        escapeHtml(col.desc) +
+        (col.fk ? `<div class="fk-ref">FK → ${escapeHtml(col.fk)}</div>` : "");
 
       const tdType = document.createElement("td");
       tdType.style.fontFamily = "'Cascadia Code', Consolas, monospace";
@@ -512,7 +524,11 @@ async function runPreview() {
     const res = await fetch("/api/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ db_key: exam.db_key, sql: els.sqlEditor.value }),
+      body: JSON.stringify({
+        db_key: exam.db_key,
+        sql: els.sqlEditor.value,
+        question_type: getCurrentQuestion()?.type || null,
+      }),
     });
     const data = await res.json();
 
@@ -643,6 +659,15 @@ async function resetCurrentDatabase() {
   }
 }
 
+function activateLeftTab(tabName) {
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-content").forEach((c) => {
+    c.classList.toggle("active", c.id === `tab-${tabName}`);
+  });
+}
+
 /* Event Bindings */
 function bindEvents() {
   els.themeToggleBtn.addEventListener("click", toggleTheme);
@@ -653,13 +678,10 @@ function bindEvents() {
   els.examSelect.addEventListener("change", (e) => selectExam(e.target.value));
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-content").forEach((c) => c.classList.remove("active"));
-      btn.classList.add("active");
-      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-    });
+    btn.addEventListener("click", () => activateLeftTab(btn.dataset.tab));
   });
+
+  els.openSchemaTabBtn.addEventListener("click", () => activateLeftTab("schema"));
 
   document.querySelectorAll(".out-tab").forEach((btn) => {
     btn.addEventListener("click", () => activateOutputTab(btn.dataset.out));

@@ -818,6 +818,13 @@ kbd {
   margin: 0;
 }
 
+.fk-ref {
+  font-size: 11px;
+  color: var(--warning);
+  font-family: 'Cascadia Code', Consolas, monospace;
+  margin-top: 2px;
+}
+
 /* Toast */
 .toast {
   position: fixed;

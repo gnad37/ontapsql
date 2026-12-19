@@ -1,5 +1,17 @@
 """Exams 301 and 302 for UIT_PRACTICE_QLKB."""
 
+from datasets.qlkb import DDL_SQL
+
+_CAU_1_QLKB = {
+    "id": "1",
+    "label": "Câu 1",
+    "points": 3.0,
+    "type": "ddl",
+    "prompt": "Tạo cơ sở dữ liệu tên “QLKB” bao gồm các quan hệ như bảng thuộc tính (xem tab Lược đồ). Khai báo đầy đủ khóa chính (PRIMARY KEY) và khóa ngoại (FOREIGN KEY) giữa các bảng.",
+    "hint": "Tạo bảng cha trước, bảng con sau (BENHNHAN, BACSI, THUOC -> KHAMBENH -> DONTHUOC -> CHITIETDT), hoặc tạo cả 6 bảng rồi dùng ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY. Bảng CHITIETDT có khóa chính phức hợp: PRIMARY KEY (MaDT, MaThuoc). Bạn có thể viết kèm CREATE DATABASE QLKB và USE QLKB bình thường.",
+    "solution": DDL_SQL.strip(),
+}
+
 EXAMS_QLKB = [
     {
         "id": "qlkb_301",
@@ -9,6 +21,7 @@ EXAMS_QLKB = [
         "db_key": "qlkb",
         "duration_minutes": 75,
         "questions": [
+            dict(_CAU_1_QLKB),
             {
                 "id": "2.1",
                 "label": "Câu 2.1",
@@ -241,6 +254,7 @@ EXAMS_QLKB = [
         "db_key": "qlkb",
         "duration_minutes": 75,
         "questions": [
+            dict(_CAU_1_QLKB),
             {
                 "id": "2.1",
                 "label": "Câu 2.1",

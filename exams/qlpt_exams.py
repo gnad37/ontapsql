@@ -1,5 +1,17 @@
 """Exams 101 and 102 for UIT_PRACTICE_QLPT."""
 
+from datasets.qlpt import DDL_SQL
+
+_CAU_1_QLPT = {
+    "id": "1",
+    "label": "Câu 1",
+    "points": 3.0,
+    "type": "ddl",
+    "prompt": "Tạo cơ sở dữ liệu tên “QLPT” bao gồm các quan hệ như bảng thuộc tính (xem tab Lược đồ). Khai báo đầy đủ khóa chính (PRIMARY KEY) và khóa ngoại (FOREIGN KEY) giữa các bảng.",
+    "hint": "Tạo bảng cha trước, bảng con sau (PHONGTRO, CUDAN, DICHVU -> HOPDONG -> PHIEUTINHTIEN -> CHITIETTTDV), hoặc tạo cả 6 bảng rồi dùng ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY. Bảng CHITIETTTDV có khóa chính phức hợp: PRIMARY KEY (MaPTT, MADV). Bạn có thể viết kèm CREATE DATABASE QLPT và USE QLPT bình thường.",
+    "solution": DDL_SQL.strip(),
+}
+
 EXAMS_QLPT = [
     {
         "id": "qlpt_101",
@@ -9,6 +21,7 @@ EXAMS_QLPT = [
         "db_key": "qlpt",
         "duration_minutes": 75,
         "questions": [
+            dict(_CAU_1_QLPT),
             {
                 "id": "2.1",
                 "label": "Câu 2.1",
@@ -225,6 +238,7 @@ EXAMS_QLPT = [
         "db_key": "qlpt",
         "duration_minutes": 75,
         "questions": [
+            dict(_CAU_1_QLPT),
             {
                 "id": "2.1",
                 "label": "Câu 2.1",

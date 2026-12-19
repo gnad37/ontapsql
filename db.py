@@ -37,11 +37,22 @@ DANGEROUS_PATTERNS = (
     (re.compile(r"\bSHUTDOWN\b", re.IGNORECASE), "SHUTDOWN"),
     (re.compile(r"\bxp_cmdshell\b", re.IGNORECASE), "xp_cmdshell"),
     (re.compile(r"\bsp_configure\b", re.IGNORECASE), "sp_configure"),
+    (re.compile(r"\bREVERT\b", re.IGNORECASE), "REVERT"),
+    (re.compile(r"\bEXECUTE\s+AS\b", re.IGNORECASE), "EXECUTE AS"),
+    (re.compile(r"\bEXEC\s*\(", re.IGNORECASE), "EXEC(...)"),
+    (re.compile(r"\bsp_executesql\b", re.IGNORECASE), "sp_executesql"),
 )
 
 USE_STATEMENT_RE = re.compile(
     r"(?im)^\s*USE\s+\[?[\w.\-]+\]?\s*;?\s*(?:--[^\n]*)?$"
 )
+CREATE_DB_LINE_RE = re.compile(
+    r"(?im)^\s*CREATE\s+DATABASE\s+\[?[\w.\-]+\]?\s*;?\s*(?:--[^\n]*)?$"
+)
+CREATE_DB_INLINE_RE = re.compile(
+    r"(?im)^\s*CREATE\s+DATABASE\s+\[?[\w.\-]+\]?\s*;\s*"
+)
+DBO_PREFIX_RE = re.compile(r"(?i)(?<![\w\]])\[?dbo\]?\.")
 GO_SPLIT_RE = re.compile(r"(?im)^\s*GO\s*(?:--[^\n]*)?$")
 
 
@@ -151,20 +162,44 @@ def _strip_comments_for_inspection(sql: str) -> str:
     return without_line
 
 
-def sanitize_student_sql(sql: str) -> tuple[str, list[str]]:
-    """Validate SQL against dangerous server commands and strip USE statements."""
+def sanitize_student_sql(
+    sql: str,
+    allow_create_db: bool = False,
+) -> tuple[str, list[str]]:
+    """Validate SQL against dangerous server commands and strip USE/sandbox statements."""
     if not sql or not sql.strip():
         return "", []
 
     normalized = sql.replace("\r\n", "\n").replace("\r", "\n")
     inspectable = _strip_comments_for_inspection(normalized)
     for pattern, label in DANGEROUS_PATTERNS:
+        if allow_create_db and label == "CREATE DATABASE":
+            continue
         if pattern.search(inspectable):
             raise ValueError(
                 f"Lệnh '{label}' không được phép chạy trong môi trường luyện tập."
             )
 
     warnings: list[str] = []
+    if allow_create_db:
+        create_db_stripped = False
+        if CREATE_DB_LINE_RE.search(normalized):
+            normalized = CREATE_DB_LINE_RE.sub("", normalized)
+            create_db_stripped = True
+        if CREATE_DB_INLINE_RE.search(normalized):
+            normalized = CREATE_DB_INLINE_RE.sub("", normalized)
+            create_db_stripped = True
+        if create_db_stripped:
+            warnings.append(
+                "Đã tự động bỏ qua câu lệnh CREATE DATABASE ... (hệ thống tự tạo không gian riêng để chấm các bảng của bạn)."
+            )
+
+        if DBO_PREFIX_RE.search(normalized):
+            normalized = DBO_PREFIX_RE.sub("", normalized)
+            warnings.append(
+                "Đã tự động bỏ tiền tố schema dbo. để các bảng được tạo an toàn trong vùng cách ly."
+            )
+
     if USE_STATEMENT_RE.search(normalized):
         normalized = USE_STATEMENT_RE.sub("", normalized)
         warnings.append(
@@ -207,7 +242,7 @@ def ensure_database_exists(
         try:
             cur = db_conn.cursor()
             cur.execute(
-                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = 'dbo'"
             )
             existing_tables = {row[0].upper() for row in cur.fetchall()}
             cur.close()
@@ -244,7 +279,7 @@ def ensure_database_exists(
     try:
         cur = db_conn.cursor()
         cur.execute(
-            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = 'dbo'"
         )
         existing_tables = {row[0].upper() for row in cur.fetchall()}
         cur.close()
@@ -278,6 +313,7 @@ def _drop_scoped_tables(conn: Any, target_tables: list[str]) -> None:
                    OBJECT_NAME(fk.referenced_object_id) AS ref_table,
                    fk.name
             FROM sys.foreign_keys fk
+            WHERE OBJECT_SCHEMA_NAME(fk.parent_object_id) = 'dbo'
             """
         )
         for schema_name, parent_table, ref_table, fk_name in cur.fetchall():
@@ -288,7 +324,7 @@ def _drop_scoped_tables(conn: Any, target_tables: list[str]) -> None:
                 )
 
         cur.execute(
-            "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+            "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = 'dbo'"
         )
         existing = {(r[1] or "").upper(): (r[0] or "dbo", r[1]) for r in cur.fetchall()}
         for tbl in target_tables:
@@ -349,9 +385,10 @@ def drop_custom_triggers_and_checks(
                 if allowed is None and not is_cloud_mode():
                     cur.execute(f"DROP TRIGGER [{trg_name}] ON DATABASE")
             else:
-                if allowed is None or (table_name or "").upper() in allowed:
-                    schema = schema_name or "dbo"
-                    cur.execute(f"DROP TRIGGER [{schema}].[{trg_name}]")
+                if (schema_name or "dbo").lower() == "dbo" and (
+                    allowed is None or (table_name or "").upper() in allowed
+                ):
+                    cur.execute(f"DROP TRIGGER [dbo].[{trg_name}]")
 
         cur.execute(
             """
@@ -363,10 +400,11 @@ def drop_custom_triggers_and_checks(
             """
         )
         for schema_name, table_name, chk_name in cur.fetchall():
-            if allowed is None or (table_name or "").upper() in allowed:
-                schema = schema_name or "dbo"
+            if (schema_name or "dbo").lower() == "dbo" and (
+                allowed is None or (table_name or "").upper() in allowed
+            ):
                 cur.execute(
-                    f"ALTER TABLE [{schema}].[{table_name}] DROP CONSTRAINT [{chk_name}]"
+                    f"ALTER TABLE [dbo].[{table_name}] DROP CONSTRAINT [{chk_name}]"
                 )
     finally:
         cur.close()

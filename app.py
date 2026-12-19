@@ -77,6 +77,7 @@ if STATIC_DIR.exists():
 class RunRequest(BaseModel):
     db_key: str
     sql: str
+    question_type: str | None = None
 
 
 class GradeRequest(BaseModel):
@@ -260,7 +261,7 @@ def api_run(req: RunRequest) -> dict[str, Any]:
         ensure_initialized()
     except Exception as exc:
         return {"ok": False, "error": f"Không thể khởi tạo CSDL: {exc}", "warnings": []}
-    return run_preview_query(req.db_key, req.sql)
+    return run_preview_query(req.db_key, req.sql, req.question_type)
 
 
 @app.post("/api/grade")
