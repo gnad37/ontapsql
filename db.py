@@ -1,0 +1,424 @@
+"""SQL Server connection (local pyodbc + cloud pymssql), sanitization, and reset helpers."""
+
+from __future__ import annotations
+
+import datetime
+import decimal
+import os
+import re
+from typing import Any
+
+try:
+    import pyodbc  # type: ignore
+except ImportError:
+    pyodbc = None  # type: ignore
+
+try:
+    import pymssql  # type: ignore
+except ImportError:
+    pymssql = None  # type: ignore
+
+_error_classes: list[type[BaseException]] = []
+if pyodbc is not None:
+    _error_classes.append(pyodbc.Error)
+if pymssql is not None:
+    _error_classes.append(pymssql.Error)
+DB_ERRORS: tuple[type[BaseException], ...] = tuple(_error_classes) or (Exception,)
+
+PREFERRED_DRIVERS = (
+    "ODBC Driver 18 for SQL Server",
+    "ODBC Driver 17 for SQL Server",
+)
+
+DANGEROUS_PATTERNS = (
+    (re.compile(r"\bDROP\s+DATABASE\b", re.IGNORECASE), "DROP DATABASE"),
+    (re.compile(r"\bCREATE\s+DATABASE\b", re.IGNORECASE), "CREATE DATABASE"),
+    (re.compile(r"\bALTER\s+DATABASE\b", re.IGNORECASE), "ALTER DATABASE"),
+    (re.compile(r"\bSHUTDOWN\b", re.IGNORECASE), "SHUTDOWN"),
+    (re.compile(r"\bxp_cmdshell\b", re.IGNORECASE), "xp_cmdshell"),
+    (re.compile(r"\bsp_configure\b", re.IGNORECASE), "sp_configure"),
+)
+
+USE_STATEMENT_RE = re.compile(
+    r"(?im)^\s*USE\s+\[?[\w.\-]+\]?\s*;?\s*(?:--[^\n]*)?$"
+)
+GO_SPLIT_RE = re.compile(r"(?im)^\s*GO\s*(?:--[^\n]*)?$")
+
+
+def is_cloud_mode() -> bool:
+    """Return True when SQL_SERVER_HOST is configured (Azure SQL / remote SQL Server)."""
+    return bool(os.environ.get("SQL_SERVER_HOST", "").strip())
+
+
+def is_cloud_configured() -> bool:
+    """Return True when all 4 required Azure SQL env vars are non-empty."""
+    required = (
+        "SQL_SERVER_HOST",
+        "SQL_SERVER_DATABASE",
+        "SQL_SERVER_USER",
+        "SQL_SERVER_PASSWORD",
+    )
+    return all(bool(os.environ.get(k, "").strip()) for k in required)
+
+
+def is_vercel_env() -> bool:
+    """Return True when running inside Vercel Functions."""
+    return bool(os.environ.get("VERCEL"))
+
+
+def resolve_database_name(default_db_name: str) -> str:
+    """In cloud mode all datasets share SQL_SERVER_DATABASE; locally each uses its own DB."""
+    if is_cloud_mode():
+        cloud_db = os.environ.get("SQL_SERVER_DATABASE", "").strip()
+        if cloud_db:
+            return cloud_db
+    return default_db_name
+
+
+def get_odbc_driver() -> str:
+    """Return the preferred installed SQL Server ODBC driver name for local Windows mode."""
+    if pyodbc is None:
+        raise RuntimeError("Thư viện pyodbc chưa được cài đặt.")
+    installed = set(pyodbc.drivers())
+    for driver in PREFERRED_DRIVERS:
+        if driver in installed:
+            return driver
+    sql_drivers = [d for d in installed if "SQL Server" in d]
+    if sql_drivers:
+        return sql_drivers[0]
+    raise RuntimeError(
+        "Không tìm thấy ODBC Driver cho SQL Server (cần ODBC Driver 18 hoặc 17)."
+    )
+
+
+def get_connection(database: str = "master", autocommit: bool = True) -> Any:
+    """Open a connection to Azure SQL (pymssql) in cloud mode or local SQL Server (pyodbc)."""
+    if is_cloud_mode():
+        if pymssql is None:
+            raise RuntimeError("Thư viện pymssql chưa được cài đặt.")
+        if not is_cloud_configured():
+            raise RuntimeError(
+                "Thiếu cấu hình Azure SQL (cần đủ SQL_SERVER_HOST, SQL_SERVER_DATABASE, "
+                "SQL_SERVER_USER, SQL_SERVER_PASSWORD)."
+            )
+        host = os.environ["SQL_SERVER_HOST"].strip()
+        port = str(os.environ.get("SQL_SERVER_PORT", "1433")).strip() or "1433"
+        user = os.environ["SQL_SERVER_USER"].strip()
+        password = os.environ["SQL_SERVER_PASSWORD"]
+        target_db = resolve_database_name(database)
+        encryption = os.environ.get("SQL_SERVER_ENCRYPT", "require").strip() or "require"
+        return pymssql.connect(
+            server=host,
+            port=port,
+            user=user,
+            password=password,
+            database=target_db,
+            timeout=20,
+            login_timeout=20,
+            autocommit=autocommit,
+            tds_version="7.4",
+            encryption=encryption,
+        )
+
+    if pyodbc is None:
+        raise RuntimeError(
+            "Không tìm thấy driver SQL Server cục bộ (pyodbc) và chưa cấu hình SQL_SERVER_HOST."
+        )
+    driver = get_odbc_driver()
+    conn_str = (
+        f"Driver={{{driver}}};"
+        "Server=localhost;"
+        f"Database={database};"
+        "Trusted_Connection=yes;"
+        "TrustServerCertificate=yes;"
+    )
+    conn = pyodbc.connect(conn_str, autocommit=autocommit, timeout=15)
+    conn.timeout = 15
+    return conn
+
+
+def split_sql_batches(sql: str) -> list[str]:
+    """Split T-SQL script into batches on standalone GO lines."""
+    normalized = sql.replace("\r\n", "\n").replace("\r", "\n")
+    raw_batches = GO_SPLIT_RE.split(normalized)
+    return [b.strip() for b in raw_batches if b and b.strip()]
+
+
+def _strip_comments_for_inspection(sql: str) -> str:
+    """Remove block and line comments so safety checks do not trigger on comments."""
+    without_block = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
+    without_line = re.sub(r"--[^\n]*", " ", without_block)
+    return without_line
+
+
+def sanitize_student_sql(sql: str) -> tuple[str, list[str]]:
+    """Validate SQL against dangerous server commands and strip USE statements."""
+    if not sql or not sql.strip():
+        return "", []
+
+    normalized = sql.replace("\r\n", "\n").replace("\r", "\n")
+    inspectable = _strip_comments_for_inspection(normalized)
+    for pattern, label in DANGEROUS_PATTERNS:
+        if pattern.search(inspectable):
+            raise ValueError(
+                f"Lệnh '{label}' không được phép chạy trong môi trường luyện tập."
+            )
+
+    warnings: list[str] = []
+    if USE_STATEMENT_RE.search(normalized):
+        normalized = USE_STATEMENT_RE.sub("", normalized)
+        warnings.append(
+            "Đã tự động bỏ qua câu lệnh USE ... để đảm bảo bài làm chỉ chạy trên CSDL luyện tập."
+        )
+
+    inline_use_re = re.compile(r"(?im)^\s*USE\s+\[?[\w.\-]+\]?\s*;\s*")
+    if inline_use_re.search(normalized):
+        normalized = inline_use_re.sub("", normalized)
+        msg = (
+            "Đã tự động bỏ qua câu lệnh USE ... để đảm bảo bài làm chỉ chạy trên CSDL luyện tập."
+        )
+        if msg not in warnings:
+            warnings.append(msg)
+
+    return normalized.strip(), warnings
+
+
+def execute_batches(conn: Any, sql: str) -> None:
+    """Execute a multi-batch T-SQL string on an open connection."""
+    cursor = conn.cursor()
+    try:
+        for batch in split_sql_batches(sql):
+            cursor.execute(batch)
+            while cursor.nextset():
+                pass
+    finally:
+        cursor.close()
+
+
+def ensure_database_exists(
+    db_name: str,
+    ddl_sql: str,
+    seed_sql: str,
+    expected_tables: list[str] | None = None,
+) -> None:
+    """Ensure target schema tables exist and are seeded (supports local 3-DB and cloud 1-DB)."""
+    if is_cloud_mode():
+        db_conn = get_connection(db_name, autocommit=True)
+        try:
+            cur = db_conn.cursor()
+            cur.execute(
+                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+            )
+            existing_tables = {row[0].upper() for row in cur.fetchall()}
+            cur.close()
+
+            expected_upper = {t.upper() for t in (expected_tables or [])}
+            needs_build = (
+                (not existing_tables)
+                if not expected_upper
+                else (not expected_upper.issubset(existing_tables))
+            )
+            if needs_build:
+                _drop_scoped_tables(db_conn, expected_tables or [])
+                execute_batches(db_conn, ddl_sql)
+                execute_batches(db_conn, seed_sql)
+        finally:
+            db_conn.close()
+        return
+
+    if not db_name.startswith("UIT_PRACTICE_"):
+        raise ValueError(f"Refusing to initialize non-isolated database: {db_name}")
+
+    master_conn = get_connection("master", autocommit=True)
+    try:
+        cur = master_conn.cursor()
+        cur.execute("SELECT DB_ID(?)", db_name)
+        db_id = cur.fetchone()[0]
+        if db_id is None:
+            cur.execute(f"CREATE DATABASE [{db_name}]")
+        cur.close()
+    finally:
+        master_conn.close()
+
+    db_conn = get_connection(db_name, autocommit=True)
+    try:
+        cur = db_conn.cursor()
+        cur.execute(
+            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+        )
+        existing_tables = {row[0].upper() for row in cur.fetchall()}
+        cur.close()
+
+        needs_build = not existing_tables
+        if expected_tables:
+            expected_upper = {t.upper() for t in expected_tables}
+            if not expected_upper.issubset(existing_tables):
+                needs_build = True
+
+        if needs_build:
+            _drop_all_user_objects(db_conn)
+            execute_batches(db_conn, ddl_sql)
+            execute_batches(db_conn, seed_sql)
+    finally:
+        db_conn.close()
+
+
+def _drop_scoped_tables(conn: Any, target_tables: list[str]) -> None:
+    """Drop only tables (and their FKs/triggers/checks) belonging to a specific dataset."""
+    if not target_tables:
+        return
+    allowed = {t.upper() for t in target_tables}
+    drop_custom_triggers_and_checks(conn, target_tables)
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT OBJECT_SCHEMA_NAME(fk.parent_object_id) AS schema_name,
+                   OBJECT_NAME(fk.parent_object_id) AS parent_table,
+                   OBJECT_NAME(fk.referenced_object_id) AS ref_table,
+                   fk.name
+            FROM sys.foreign_keys fk
+            """
+        )
+        for schema_name, parent_table, ref_table, fk_name in cur.fetchall():
+            if (parent_table or "").upper() in allowed or (ref_table or "").upper() in allowed:
+                schema = schema_name or "dbo"
+                cur.execute(
+                    f"ALTER TABLE [{schema}].[{parent_table}] DROP CONSTRAINT [{fk_name}]"
+                )
+
+        cur.execute(
+            "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+        )
+        existing = {(r[1] or "").upper(): (r[0] or "dbo", r[1]) for r in cur.fetchall()}
+        for tbl in target_tables:
+            found = existing.get(tbl.upper())
+            if found:
+                schema, actual_name = found
+                cur.execute(f"DROP TABLE [{schema}].[{actual_name}]")
+    finally:
+        cur.close()
+
+
+def _drop_all_user_objects(conn: Any) -> None:
+    """Drop all custom triggers, check constraints, and tables in an isolated local DB."""
+    drop_custom_triggers_and_checks(conn)
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT OBJECT_SCHEMA_NAME(parent_object_id) AS schema_name,
+                   OBJECT_NAME(parent_object_id) AS table_name,
+                   name
+            FROM sys.foreign_keys
+            """
+        )
+        for schema_name, table_name, fk_name in cur.fetchall():
+            cur.execute(
+                f"ALTER TABLE [{schema_name}].[{table_name}] DROP CONSTRAINT [{fk_name}]"
+            )
+        cur.execute(
+            "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+        )
+        for schema_name, table_name in cur.fetchall():
+            cur.execute(f"DROP TABLE [{schema_name}].[{table_name}]")
+    finally:
+        cur.close()
+
+
+def drop_custom_triggers_and_checks(
+    conn: Any,
+    table_names: list[str] | None = None,
+) -> None:
+    """Remove user triggers and CHECK constraints (scoped to table_names when given)."""
+    allowed = {t.upper() for t in table_names} if table_names is not None else None
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT t.name,
+                   t.parent_class,
+                   OBJECT_SCHEMA_NAME(t.parent_id) AS schema_name,
+                   OBJECT_NAME(t.parent_id) AS table_name
+            FROM sys.triggers t
+            WHERE t.is_ms_shipped = 0
+            """
+        )
+        for trg_name, parent_class, schema_name, table_name in cur.fetchall():
+            if parent_class == 0:
+                if allowed is None and not is_cloud_mode():
+                    cur.execute(f"DROP TRIGGER [{trg_name}] ON DATABASE")
+            else:
+                if allowed is None or (table_name or "").upper() in allowed:
+                    schema = schema_name or "dbo"
+                    cur.execute(f"DROP TRIGGER [{schema}].[{trg_name}]")
+
+        cur.execute(
+            """
+            SELECT OBJECT_SCHEMA_NAME(parent_object_id) AS schema_name,
+                   OBJECT_NAME(parent_object_id) AS table_name,
+                   name
+            FROM sys.check_constraints
+            WHERE is_ms_shipped = 0
+            """
+        )
+        for schema_name, table_name, chk_name in cur.fetchall():
+            if allowed is None or (table_name or "").upper() in allowed:
+                schema = schema_name or "dbo"
+                cur.execute(
+                    f"ALTER TABLE [{schema}].[{table_name}] DROP CONSTRAINT [{chk_name}]"
+                )
+    finally:
+        cur.close()
+
+
+def reset_database_data(
+    db_name: str,
+    tables_delete_order: list[str],
+    seed_sql: str,
+) -> None:
+    """Drop custom checks/triggers for the dataset, wipe its rows, and re-seed."""
+    if not is_cloud_mode() and not db_name.startswith("UIT_PRACTICE_"):
+        raise ValueError(f"Refusing to reset non-isolated database: {db_name}")
+
+    conn = get_connection(db_name, autocommit=True)
+    try:
+        drop_custom_triggers_and_checks(conn, tables_delete_order)
+        cur = conn.cursor()
+        try:
+            for table_name in tables_delete_order:
+                cur.execute(f"DELETE FROM [{table_name}]")
+        finally:
+            cur.close()
+        execute_batches(conn, seed_sql)
+    finally:
+        conn.close()
+
+
+def serialize_value(val: Any) -> Any:
+    """Normalize SQL Server return values to JSON-safe Python primitives."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, decimal.Decimal):
+        if val == val.to_integral_value():
+            return int(val)
+        return float(val.normalize())
+    if isinstance(val, float):
+        if val.is_integer():
+            return int(val)
+        return round(val, 4)
+    if isinstance(val, datetime.datetime):
+        if val.hour == 0 and val.minute == 0 and val.second == 0 and val.microsecond == 0:
+            return val.strftime("%Y-%m-%d")
+        return val.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(val, datetime.date):
+        return val.strftime("%Y-%m-%d")
+    if isinstance(val, str):
+        return val.rstrip()
+    if isinstance(val, (bytes, bytearray)):
+        return val.hex()
+    return str(val)

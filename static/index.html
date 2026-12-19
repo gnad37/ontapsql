@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UIT SQL Judge — Luyện thi Thực hành Cơ sở Dữ liệu</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-badge">SQL</span>
+        <div>
+          <div class="brand-title">UIT SQL Judge</div>
+          <div class="brand-sub" id="dbStatusText">Đang kết nối SQL Server...</div>
+        </div>
+      </div>
+
+      <div class="exam-select-wrap">
+        <label for="examSelect" class="sr-only">Chọn đề thi</label>
+        <select id="examSelect" class="exam-select"></select>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div class="score-pill" title="Tổng điểm các câu đã đạt trong đề hiện tại">
+        <span>Điểm đề:</span>
+        <strong id="examScoreValue">0.0 / 7.0</strong>
+      </div>
+
+      <div class="timer-pill">
+        <span class="timer-display" id="timerDisplay">75:00</span>
+        <button id="timerToggleBtn" class="btn-icon" title="Bắt đầu / Tạm dừng đồng hồ">▶</button>
+        <button id="timerResetBtn" class="btn-icon" title="Đặt lại 75 phút">↺</button>
+      </div>
+
+      <button id="resetDbBtn" class="btn btn-outline" title="Khôi phục dữ liệu mẫu gốc cho CSDL hiện tại">
+        Reset DB
+      </button>
+
+      <button id="themeToggleBtn" class="btn btn-outline" title="Chuyển giao diện Sáng / Tối">
+        ☀️
+      </button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Pane: Questions, Schema, Live Data -->
+    <section class="pane pane-left">
+      <div class="question-strip" id="questionStrip"></div>
+
+      <div class="tabs-bar">
+        <button class="tab-btn active" data-tab="prompt">Đề bài</button>
+        <button class="tab-btn" data-tab="schema">Lược đồ (Schema)</button>
+        <button class="tab-btn" data-tab="data">Dữ liệu bảng (Live)</button>
+      </div>
+
+      <div class="tab-content active" id="tab-prompt">
+        <div class="exam-banner" id="examBanner"></div>
+
+        <article class="question-card">
+          <div class="question-meta">
+            <h2 id="qTitle">Câu 2.1</h2>
+            <div class="badges">
+              <span class="type-badge" id="qTypeBadge">CHECK</span>
+              <span class="point-badge" id="qPointBadge">0.5 điểm</span>
+            </div>
+          </div>
+
+          <p class="question-prompt" id="qPrompt"></p>
+
+          <div class="helper-actions">
+            <button class="btn btn-soft" id="toggleHintBtn">💡 Xem gợi ý</button>
+            <button class="btn btn-soft" id="toggleSolutionBtn">📖 Xem đáp án mẫu</button>
+          </div>
+
+          <div class="collapse-box hidden" id="hintBox">
+            <div class="collapse-title">Gợi ý hướng làm</div>
+            <p id="qHint"></p>
+          </div>
+
+          <div class="collapse-box hidden" id="solutionBox">
+            <div class="collapse-header">
+              <span class="collapse-title">Đáp án tham khảo (T-SQL)</span>
+              <button class="btn btn-mini" id="copySolutionBtn">Chép vào Editor</button>
+            </div>
+            <pre class="code-preview" id="qSolution"></pre>
+          </div>
+        </article>
+      </div>
+
+      <div class="tab-content" id="tab-schema">
+        <div class="schema-note">
+          Mẹo: Bấm vào <strong>tên bảng</strong> hoặc <strong>tên cột</strong> để chèn nhanh vào khung soạn SQL.
+          <span class="db-chip" id="schemaDbChip"></span>
+        </div>
+        <div class="table-scroll">
+          <table class="uit-schema-table">
+            <thead>
+              <tr>
+                <th>Quan hệ</th>
+                <th>Thuộc tính</th>
+                <th>Diễn giải</th>
+                <th>Kiểu dữ liệu</th>
+              </tr>
+            </thead>
+            <tbody id="schemaTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-content" id="tab-data">
+        <div class="data-toolbar">
+          <div class="data-table-pills" id="dataTablePills"></div>
+          <button class="btn btn-mini" id="refreshDataBtn">↻ Làm mới</button>
+        </div>
+        <div class="table-scroll" id="liveDataWrap">
+          <p class="muted">Đang tải dữ liệu...</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Pane: SQL Editor & Grader Output -->
+    <section class="pane pane-right">
+      <div class="editor-card">
+        <div class="editor-toolbar">
+          <div class="snippet-bar">
+            <span class="snippet-label">Mẫu nhanh:</span>
+            <button class="chip-btn" data-snippet="check">CHECK</button>
+            <button class="chip-btn" data-snippet="trigger">TRIGGER</button>
+            <button class="chip-btn" data-snippet="not_exists">NOT EXISTS</button>
+            <button class="chip-btn" data-snippet="left_join">LEFT JOIN</button>
+            <button class="chip-btn" data-snippet="top_ties">TOP 1 WITH TIES</button>
+          </div>
+          <div class="editor-actions-top">
+            <button class="btn btn-mini" id="clearEditorBtn" title="Xóa nội dung ô soạn">Xóa</button>
+          </div>
+        </div>
+
+        <div class="editor-wrap">
+          <div class="gutter" id="editorGutter">1</div>
+          <textarea
+            id="sqlEditor"
+            class="sql-textarea"
+            spellcheck="false"
+            placeholder="-- Nhập câu lệnh T-SQL của bạn tại đây...&#10;-- Ctrl + Enter: Chạy thử | Ctrl + Shift + Enter: Nộp & Chấm điểm"
+          ></textarea>
+        </div>
+
+        <div class="editor-footer">
+          <span class="shortcut-hint">
+            <kbd>Ctrl</kbd>+<kbd>Enter</kbd> Chạy thử &nbsp;|&nbsp;
+            <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> Nộp &amp; Chấm điểm
+          </span>
+          <div class="run-buttons">
+            <button id="runBtn" class="btn btn-secondary">▶ Chạy thử</button>
+            <button id="gradeBtn" class="btn btn-primary">✓ Nộp &amp; Chấm điểm</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="result-card" id="resultCard">
+        <div class="result-placeholder" id="resultPlaceholder">
+          <div class="placeholder-icon">🧪</div>
+          <p>Nhấn <strong>Chạy thử</strong> để xem bảng kết quả trên dữ liệu thật của SQL Server, hoặc <strong>Nộp &amp; Chấm điểm</strong> để chấm theo bộ test chuẩn UIT.</p>
+        </div>
+
+        <div id="resultBody" class="hidden">
+          <div class="result-status" id="resultStatus">
+            <div class="status-main">
+              <span class="status-icon" id="statusIcon"></span>
+              <div>
+                <div class="status-title" id="statusTitle"></div>
+                <div class="status-sub" id="statusSub"></div>
+              </div>
+            </div>
+            <div class="status-score" id="statusScore"></div>
+          </div>
+
+          <div class="alert alert-warn hidden" id="warningsBox"></div>
+          <div class="alert alert-diag hidden" id="diagnosticsBox"></div>
+          <div class="alert alert-error hidden" id="sqlErrorBox"></div>
+
+          <div class="testcases-wrap hidden" id="testCasesWrap">
+            <div class="section-label">Chi tiết kiểm thử (Test Cases)</div>
+            <ul class="testcases-list" id="testCasesList"></ul>
+          </div>
+
+          <div class="tables-output hidden" id="tablesOutput">
+            <div class="output-tabs" id="outputTabs">
+              <button class="out-tab active" data-out="student">Kết quả của bạn <span id="studentCountBadge"></span></button>
+              <button class="out-tab" data-out="expected" id="expectedTabBtn">Kết quả mong đợi <span id="expectedCountBadge"></span></button>
+            </div>
+            <div class="table-scroll out-pane active" id="out-student"></div>
+            <div class="table-scroll out-pane" id="out-expected"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
