@@ -139,6 +139,70 @@ function insertAtCursor(text) {
   updateGutter();
 }
 
+function handleSmartEnter() {
+  const ta = els.sqlEditor;
+  const val = ta.value;
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+  const currentLine = val.slice(lineStart, start);
+  const leading = (currentLine.match(/^[ \t]*/) || [""])[0];
+  const trimmed = currentLine.trimEnd();
+  const needsIndent = trimmed.endsWith("(") || /\bBEGIN$/i.test(trimmed);
+  const nextIndent = leading + (needsIndent ? "    " : "");
+
+  const prevScrollTop = ta.scrollTop;
+  const prevScrollLeft = ta.scrollLeft;
+
+  let insertText = "\n" + nextIndent;
+  if (trimmed.endsWith("(") && val.slice(end).trimStart().startsWith(")")) {
+    insertText = "\n" + nextIndent + "\n" + leading;
+  }
+
+  ta.value = val.slice(0, start) + insertText + val.slice(end);
+  const nextCaret = start + 1 + nextIndent.length;
+  ta.selectionStart = ta.selectionEnd = nextCaret;
+  ta.scrollTop = prevScrollTop;
+  ta.scrollLeft = prevScrollLeft;
+  saveCurrentCode();
+  updateGutter();
+}
+
+function outdentCurrentLine() {
+  const ta = els.sqlEditor;
+  const val = ta.value;
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+  const effectiveEnd = end > start && val[end - 1] === "\n" ? end - 1 : end;
+  const rawLineEnd = val.indexOf("\n", effectiveEnd);
+  const lineEnd = rawLineEnd === -1 ? val.length : rawLineEnd;
+
+  const lines = val.slice(lineStart, lineEnd).split("\n");
+  const removed = [];
+  const nextLines = lines.map((line) => {
+    const m = line.match(/^(?:\t| {1,4})/);
+    const cut = m ? m[0].length : 0;
+    removed.push(cut);
+    return line.slice(cut);
+  });
+
+  const totalRemoved = removed.reduce((sum, n) => sum + n, 0);
+  if (totalRemoved === 0) return;
+
+  const prevScrollTop = ta.scrollTop;
+  const prevScrollLeft = ta.scrollLeft;
+  ta.value = val.slice(0, lineStart) + nextLines.join("\n") + val.slice(lineEnd);
+  const newStart = Math.max(lineStart, start - removed[0]);
+  const newEnd = start === end ? newStart : Math.max(newStart, end - totalRemoved);
+  ta.selectionStart = newStart;
+  ta.selectionEnd = newEnd;
+  ta.scrollTop = prevScrollTop;
+  ta.scrollLeft = prevScrollLeft;
+  saveCurrentCode();
+  updateGutter();
+}
+
 function saveCurrentCode() {
   if (state.currentExamId && state.currentQuestionId) {
     localStorage.setItem(
@@ -778,6 +842,12 @@ function bindEvents() {
       if (sqlAutocomplete) sqlAutocomplete.triggerManual();
     } else if (sqlAutocomplete && sqlAutocomplete.handleKeyDown(e)) {
       return;
+    } else if (e.key === "Enter" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing) {
+      e.preventDefault();
+      handleSmartEnter();
+    } else if (e.key === "Tab" && e.shiftKey) {
+      e.preventDefault();
+      outdentCurrentLine();
     } else if (e.key === "Tab") {
       e.preventDefault();
       insertAtCursor("    ");
