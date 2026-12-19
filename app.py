@@ -157,6 +157,7 @@ def api_exams() -> dict[str, Any]:
                     "prompt": q["prompt"],
                     "hint": q["hint"],
                     "solution": q["solution"],
+                    "difficulty": q.get("difficulty"),
                 }
             )
         exams_payload.append(

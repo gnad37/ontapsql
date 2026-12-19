@@ -644,7 +644,13 @@ def _grade_trigger(
 ) -> dict[str, Any]:
     max_score = float(question["points"])
     target_table = question["target_table"]
-    expected_event = question["expected_event"].upper()
+    raw_events = question.get("expected_events")
+    if raw_events:
+        required_events = [e.upper() for e in raw_events]
+    else:
+        required_events = [question["expected_event"].upper()]
+    required_set = set(required_events)
+    events_label = ", ".join(required_events)
     start = time.perf_counter()
 
     conn = get_connection(dataset.DB_NAME, autocommit=True)
@@ -696,28 +702,27 @@ def _grade_trigger(
                 ],
             }
 
-        matching_event = [t for t in matching_table if expected_event in t["events"]]
-        if not matching_event:
-            actual_events = ", ".join(
-                sorted({ev for t in matching_table for ev in t["events"]})
-            )
+        covered_events = {ev for t in matching_table for ev in t["events"]}
+        if not required_set.issubset(covered_events):
+            actual_events = ", ".join(sorted(covered_events)) or "không có"
+            missing_events = ", ".join(sorted(required_set - covered_events))
             return {
                 "passed": False,
                 "score": 0.0,
                 "max_score": max_score,
                 "message": (
                     f"Trigger trên bảng {target_table} đang bắt sự kiện ({actual_events}), "
-                    f"nhưng đề yêu cầu thao tác {expected_event}!"
+                    f"nhưng đề yêu cầu bắt đủ ({events_label}) — đang thiếu: {missing_events}!"
                 ),
                 "warnings": warnings,
                 "test_cases": [
                     {"name": f"Gắn Trigger đúng bảng {target_table}", "passed": True},
-                    {"name": f"Bắt sự kiện FOR {expected_event}", "passed": False},
+                    {"name": f"Bắt đủ sự kiện FOR {events_label}", "passed": False},
                 ],
             }
 
         test_cases: list[dict[str, Any]] = [
-            {"name": f"Gắn Trigger đúng bảng {target_table} (FOR {expected_event})", "passed": True}
+            {"name": f"Gắn Trigger đúng bảng {target_table} (FOR {events_label})", "passed": True}
         ]
         all_passed = True
 
@@ -726,6 +731,8 @@ def _grade_trigger(
             all_passed = _run_aggregate_tests(conn, question, test_cases)
         elif mode == "calc_or_validate":
             all_passed = _run_calc_or_validate_tests(conn, question, test_cases)
+        elif mode == "validate_only":
+            all_passed = _run_validate_only_tests(conn, question, test_cases)
 
         duration_ms = round((time.perf_counter() - start) * 1000, 1)
         return {
@@ -734,7 +741,7 @@ def _grade_trigger(
             "max_score": max_score,
             "duration_ms": duration_ms,
             "message": (
-                f"Xuất sắc! Trigger trên {target_table} (FOR {expected_event}) vượt qua tất cả {len(test_cases)} kiểm thử (kể cả xử lý nhiều dòng)."
+                f"Xuất sắc! Trigger trên {target_table} (FOR {events_label}) vượt qua tất cả {len(test_cases)} kiểm thử (kể cả xử lý nhiều dòng)."
                 if all_passed
                 else "Trigger chưa vượt qua hết các ca kiểm thử."
             ),
@@ -754,6 +761,46 @@ def _run_aggregate_tests(
 ) -> bool:
     all_passed = True
     for test in question["aggregate_tests"]:
+        should_fail = bool(test.get("should_fail", False))
+        if should_fail:
+            threw = False
+            try:
+                _exec_and_drain(conn, test["sql"])
+            except DB_ERRORS:
+                threw = True
+
+            if not threw:
+                all_passed = False
+                test_cases.append(
+                    {
+                        "name": test["desc"],
+                        "passed": False,
+                        "detail": "Trigger không chặn thao tác vi phạm (thiếu RAISERROR / ROLLBACK TRANSACTION)!",
+                    }
+                )
+                continue
+
+            sub_ok = True
+            failures: list[str] = []
+            for exp in test.get("expectations", []):
+                actual = _fetch_scalar(conn, exp["verify_sql"])
+                expected = _canonical_cell(exp["expected"])
+                if actual != expected:
+                    sub_ok = False
+                    failures.append(
+                        f"Trigger có báo lỗi nhưng QUÊN gọi ROLLBACK TRANSACTION! {exp['label']} (thực tế: {actual}, mong đợi: {expected})"
+                    )
+            if not sub_ok:
+                all_passed = False
+            test_cases.append(
+                {
+                    "name": test["desc"],
+                    "passed": sub_ok,
+                    "detail": "; ".join(failures) if failures else None,
+                }
+            )
+            continue
+
         try:
             _exec_and_drain(conn, test["sql"])
         except DB_ERRORS as exc:
@@ -768,8 +815,8 @@ def _run_aggregate_tests(
             continue
 
         sub_ok = True
-        failures: list[str] = []
-        for exp in test["expectations"]:
+        failures = []
+        for exp in test.get("expectations", []):
             actual = _fetch_scalar(conn, exp["verify_sql"])
             expected = _canonical_cell(exp["expected"])
             if actual != expected:
@@ -785,6 +832,54 @@ def _run_aggregate_tests(
                 "detail": "; ".join(failures) if failures else None,
             }
         )
+    return all_passed
+
+
+def _run_validate_only_tests(
+    conn: Any,
+    question: dict[str, Any],
+    test_cases: list[dict[str, Any]],
+) -> bool:
+    all_passed = True
+    for case in question["validation_cases"]:
+        should_succeed = bool(case["should_succeed"])
+        threw = False
+        err_msg: str | None = None
+        try:
+            _exec_and_drain(conn, case["sql"])
+        except DB_ERRORS as exc:
+            threw = True
+            err_msg = _format_sql_error(exc)
+
+        ok = True
+        detail: str | None = None
+        if should_succeed:
+            if threw:
+                ok = False
+                detail = f"Dữ liệu hợp lệ nhưng bị Trigger chặn nhầm: {err_msg}"
+            elif "verify_sql" in case:
+                actual = _fetch_scalar(conn, case["verify_sql"])
+                expected = _canonical_cell(case["expected"])
+                if actual != expected:
+                    ok = False
+                    detail = f"{case.get('verify_label', 'Giá trị kiểm tra')} (thực tế: {actual}, mong đợi: {expected})"
+        else:
+            if not threw:
+                ok = False
+                detail = "Trigger không chặn dữ liệu vi phạm! (Cẩn thận lỗi dùng biến @x nếu sai ở test nhiều dòng)."
+            elif "verify_sql" in case:
+                actual = _fetch_scalar(conn, case["verify_sql"])
+                expected = _canonical_cell(case["expected"])
+                if actual != expected:
+                    ok = False
+                    detail = (
+                        "Trigger có báo lỗi (RAISERROR) nhưng QUÊN gọi ROLLBACK TRANSACTION "
+                        f"nên dữ liệu sai vẫn bị lưu! (thực tế: {actual}, mong đợi: {expected})"
+                    )
+
+        if not ok:
+            all_passed = False
+        test_cases.append({"name": case["desc"], "passed": ok, "detail": detail})
     return all_passed
 
 

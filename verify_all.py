@@ -62,8 +62,9 @@ def assert_no_leaked_ddl_sandboxes() -> None:
         assert not users, f"Leaked ddl_u_* users in {ds.DB_NAME}: {users}"
 
 
-def assert_all_54_pass() -> None:
-    print("=== 1. Testing ALL 54 Reference Solutions (6 exams x 9 questions) ===")
+def assert_all_90_pass() -> None:
+    print("=== 1. Testing ALL 90 Reference Solutions (10 exams x 9 questions) ===")
+    assert len(ALL_EXAMS) == 10, f"Expected 10 exams, got {len(ALL_EXAMS)}"
     total_q = 0
     for exam in ALL_EXAMS:
         exam_score = 0.0
@@ -90,7 +91,7 @@ def assert_all_54_pass() -> None:
             exam_score += res["score"]
         assert abs(exam_score - 10.0) < 1e-6, f"{exam['id']} score = {exam_score}"
         print(f"  => {exam['id']} TOTAL SCORE: {exam_score:.1f} / 10.0\n")
-    assert total_q == 54, f"Expected 54 questions, got {total_q}"
+    assert total_q == 90, f"Expected 90 questions, got {total_q}"
     assert_no_leaked_ddl_sandboxes()
 
 
@@ -390,6 +391,133 @@ def assert_negative_regressions() -> None:
         assert not r["passed"] and "không được phép" in r["message"], (evil, r)
     print("  [OK] Câu 1 security blocks (REVERT, EXECUTE AS, DROP DATABASE) verified")
 
+    # 3.14 QLTV / QLDT Trigger & Boss Query Negative Regressions
+    # Missing UPDATE event on qltv_401 2.2
+    missing_upd = """
+    CREATE TRIGGER TRG_401_NO_UPD
+    ON PHIEUMUON
+    FOR INSERT
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM inserted i JOIN DOCGIA dg ON i.MaDG = dg.MaDG
+            WHERE i.NgayMuon < dg.NgayLapThe OR dg.TrangThaiThe <> N'Hoạt động'
+        )
+        BEGIN
+            RAISERROR(N'Sai', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qltv_401", "2.2", missing_upd)
+    assert not r["passed"] and "UPDATE" in r["message"], r
+    print("  [OK] Caught missing UPDATE event in qltv_401 2.2")
+
+    # RAISERROR without ROLLBACK TRANSACTION on qltv_401 2.2
+    no_rb_401 = """
+    CREATE TRIGGER TRG_401_NO_RB
+    ON PHIEUMUON
+    FOR INSERT, UPDATE
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1 FROM inserted i JOIN DOCGIA dg ON i.MaDG = dg.MaDG
+            WHERE i.NgayMuon < dg.NgayLapThe OR dg.TrangThaiThe <> N'Hoạt động'
+        )
+            RAISERROR(N'Quên rollback', 16, 1)
+    END;
+    """
+    r = grade_question("qltv_401", "2.2", no_rb_401)
+    assert not r["passed"] and any("ROLLBACK" in (tc.get("detail") or "") for tc in r["test_cases"]), r
+    print("  [OK] Caught RAISERROR without ROLLBACK in qltv_401 2.2")
+
+    # Single-row DECLARE @MaDG bug on qltv_401 2.3 multi-reader INSERT
+    single_dg_trg = """
+    CREATE TRIGGER TRG_401_SINGLE_DG
+    ON CHITIETPM
+    FOR INSERT, UPDATE
+    AS
+    BEGIN
+        DECLARE @MaDG char(5);
+        SELECT @MaDG = pm.MaDG FROM inserted i JOIN PHIEUMUON pm ON i.MaPM = pm.MaPM;
+        IF (SELECT COUNT(*) FROM CHITIETPM ct JOIN PHIEUMUON pm ON ct.MaPM = pm.MaPM WHERE pm.MaDG = @MaDG AND ct.NgayTra IS NULL) > 3
+        BEGIN
+            RAISERROR(N'Vuot 3', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qltv_401", "2.3", single_dg_trg)
+    assert not r["passed"], "Single-row DECLARE @MaDG bug should fail multi-reader quota test!"
+    print("  [OK] Caught single-row DECLARE @MaDG bug in qltv_401 2.3")
+
+    # Naive UPDATE DAUSACH SET SoLuongTon = SoLuongTon - 1 without GROUP BY in qltv_402 2.3
+    naive_stock_trg = """
+    CREATE TRIGGER TRG_402_NAIVE_STOCK
+    ON CHITIETPM
+    FOR INSERT
+    AS
+    BEGIN
+        UPDATE ds
+        SET ds.SoLuongTon = ds.SoLuongTon - 1
+        FROM DAUSACH ds
+        JOIN inserted i ON ds.MaSach = i.MaSach
+        WHERE i.NgayTra IS NULL;
+        IF EXISTS (SELECT 1 FROM DAUSACH ds JOIN inserted i ON ds.MaSach = i.MaSach WHERE ds.SoLuongTon < 0)
+        BEGIN
+            RAISERROR(N'Het hang', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qltv_402", "2.3", naive_stock_trg)
+    assert not r["passed"], "Naive JOIN UPDATE without GROUP BY must fail when 2 rows borrow same S0005!"
+    print("  [OK] Caught missing GROUP BY SoLuongTon - 1 bug in qltv_402 2.3")
+
+    # Missing UNION SELECT MaLHP FROM deleted in qldt_502 2.2
+    no_deleted_502 = """
+    CREATE TRIGGER TRG_502_NO_DEL
+    ON KETQUAHP
+    FOR INSERT, UPDATE, DELETE
+    AS
+    BEGIN
+        UPDATE lhp
+        SET lhp.SiSo = (SELECT COUNT(*) FROM KETQUAHP kq WHERE kq.MaLHP = lhp.MaLHP)
+        FROM LOPHOCPHAN lhp
+        WHERE lhp.MaLHP IN (SELECT MaLHP FROM inserted);
+    END;
+    """
+    r = grade_question("qldt_502", "2.2", no_deleted_502)
+    assert not r["passed"], "Missing UNION deleted should fail UPDATE class move & DELETE!"
+    print("  [OK] Caught missing UNION SELECT FROM deleted in qldt_502 2.2")
+
+    # Naive global TOP 1 WITH TIES instead of max-per-group in qltv_401 3.5
+    naive_max_401 = """
+    SELECT TOP 1 WITH TIES ds.TheLoai, ds.MaSach, ds.TenSach, COUNT(*) AS SoLuot
+    FROM DAUSACH ds
+    JOIN CHITIETPM ct ON ds.MaSach = ct.MaSach
+    JOIN PHIEUMUON pm ON ct.MaPM = pm.MaPM
+    WHERE YEAR(pm.NgayMuon) = 2024
+    GROUP BY ds.TheLoai, ds.MaSach, ds.TenSach
+    ORDER BY COUNT(*) DESC;
+    """
+    r = grade_question("qltv_401", "3.5", naive_max_401)
+    assert not r["passed"], "Global TOP 1 must fail max-per-group qltv_401 3.5!"
+    print("  [OK] Caught naive global TOP 1 in qltv_401 3.5 max-per-group")
+
+    # Naive INNER JOIN missing 0-loan staff NV004 in qltv_402 3.4
+    naive_inner_402 = """
+    SELECT TOP 1 WITH TIES nv.MaNV, nv.HoTenNV
+    FROM NHANVIENTV nv
+    JOIN PHIEUMUON pm ON nv.MaNV = pm.MaNV
+    WHERE YEAR(pm.NgayMuon) = 2024
+    GROUP BY nv.MaNV, nv.HoTenNV
+    ORDER BY COUNT(pm.MaPM) ASC;
+    """
+    r = grade_question("qltv_402", "3.4", naive_inner_402)
+    assert not r["passed"], "INNER JOIN missing 0-loan staff NV004 should fail qltv_402 3.4!"
+    print("  [OK] Caught INNER JOIN missing 0-loan staff in qltv_402 3.4")
+
     assert_no_leaked_ddl_sandboxes()
     print("  [OK] Verified zero leaked ddl_* schemas or ddl_u_* users!\n")
 
@@ -397,12 +525,12 @@ def assert_negative_regressions() -> None:
 def assert_api_endpoints() -> None:
     print("=== 4. Testing FastAPI Endpoints via TestClient ===")
     with TestClient(app) as client:
-        for path in ["/", "/api/health", "/api/exams", "/api/schema/qlpt", "/api/schema/qlkb", "/api/schema/qlsc"]:
+        for path in ["/", "/api/health", "/api/exams", "/api/schema/qlpt", "/api/schema/qlkb", "/api/schema/qlsc", "/api/schema/qltv", "/api/schema/qldt"]:
             resp = client.get(path)
             assert resp.status_code == 200, f"GET {path} -> {resp.status_code}"
 
         health = client.get("/api/health").json()
-        assert health["ok"] and len(health["practice_databases"]) == 3, health
+        assert health["ok"] and len(health["practice_databases"]) == 5, health
 
         run_resp = client.post(
             "/api/run",
@@ -476,8 +604,8 @@ def assert_vercel_and_cloud_compat() -> None:
             assert h["ok"] is False and h["needs_setup"] is True, h
 
             ex = client.get("/api/exams").json()
-            assert len(ex["exams"]) == 6
-            assert all(e["total_points"] == 10.0 and len(e["questions"]) == 9 for e in ex["exams"]), ex
+            assert len(ex["exams"]) == 10
+            assert all(abs(e["total_points"] - 10.0) < 1e-6 and len(e["questions"]) == 9 for e in ex["exams"]), ex
 
             sc = client.get("/api/schema/qlpt").json()
             assert sc["db_not_configured"] is True and len(sc["schema"]) == 6, sc
@@ -514,7 +642,7 @@ def main() -> int:
     before_personal = snapshot_personal_dbs()
     init_all_practice_databases()
 
-    assert_all_54_pass()
+    assert_all_90_pass()
     assert_validation_style_triggers_pass()
     assert_negative_regressions()
     assert_api_endpoints()

@@ -35,6 +35,7 @@ const els = {
   examBanner: document.getElementById("examBanner"),
   qTitle: document.getElementById("qTitle"),
   qTypeBadge: document.getElementById("qTypeBadge"),
+  qHardBadge: document.getElementById("qHardBadge"),
   qPointBadge: document.getElementById("qPointBadge"),
   qPrompt: document.getElementById("qPrompt"),
   openSchemaTabBtn: document.getElementById("openSchemaTabBtn"),
@@ -236,6 +237,8 @@ async function loadExams() {
     qlpt: { label: "Quản lý phòng trọ (QLPT — Đề UIT)", items: [] },
     qlkb: { label: "Quản lý khám bệnh (QLKB — Đề UIT)", items: [] },
     qlsc: { label: "Quản lý sửa chữa ô tô (QLSC — Bộ đề luyện)", items: [] },
+    qltv: { label: "Quản lý thư viện (QLTV — Trigger & Chặn điểm)", items: [] },
+    qldt: { label: "Quản lý đào tạo & thi cử (QLDT — Nâng cao chuẩn QLGV)", items: [] },
   };
   for (const ex of state.exams) {
     (groups[ex.db_key]?.items || groups.qlsc.items).push(ex);
@@ -295,12 +298,19 @@ function renderQuestionStrip() {
   els.questionStrip.innerHTML = "";
   for (const q of exam.questions) {
     const btn = document.createElement("button");
-    btn.className = "q-pill" + (q.id === state.currentQuestionId ? " active" : "");
+    const isHard = q.difficulty === "hard";
+    btn.className =
+      "q-pill" +
+      (isHard ? " hard" : "") +
+      (q.id === state.currentQuestionId ? " active" : "");
     const status = state.resultsByKey[`${exam.id}:${q.id}`];
     let dotCls = "q-dot";
     if (status?.passed === true) dotCls += " pass";
     else if (status?.passed === false) dotCls += " fail";
-    btn.innerHTML = `<span class="${dotCls}"></span><span>${q.id}</span><small style="opacity:.7">(${q.points}đ)</small>`;
+    const starHtml = isHard
+      ? `<span class="q-hard-star" title="Câu khó chặn điểm">★</span>`
+      : "";
+    btn.innerHTML = `<span class="${dotCls}"></span><span>${q.id}</span>${starHtml}<small style="opacity:.7">(${q.points}đ)</small>`;
     btn.addEventListener("click", () => selectQuestion(q.id));
     els.questionStrip.appendChild(btn);
   }
@@ -335,6 +345,9 @@ function selectQuestion(qId) {
           ? "TRIGGER"
           : "TRUY VẤN (SELECT)";
   els.qTypeBadge.textContent = typeLabel;
+  if (els.qHardBadge) {
+    els.qHardBadge.classList.toggle("hidden", q.difficulty !== "hard");
+  }
   els.qPointBadge.textContent = `${q.points} điểm`;
   els.qPrompt.textContent = q.prompt;
   els.qHint.textContent = q.hint;

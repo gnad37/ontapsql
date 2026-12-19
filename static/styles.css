@@ -292,6 +292,16 @@ body {
   color: var(--primary);
 }
 
+.q-pill.hard:not(.active) {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.q-hard-star {
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1;
+}
+
 .q-dot {
   width: 8px;
   height: 8px;
@@ -376,7 +386,7 @@ body {
   gap: 6px;
 }
 
-.type-badge, .point-badge {
+.type-badge, .point-badge, .hard-badge {
   font-size: 11.5px;
   font-weight: 700;
   padding: 3px 8px;
@@ -386,6 +396,12 @@ body {
 .type-badge {
   background: rgba(59, 130, 246, 0.16);
   color: var(--primary);
+}
+
+.hard-badge {
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--danger);
+  border: 1px solid rgba(239, 68, 68, 0.32);
 }
 
 .point-badge {
