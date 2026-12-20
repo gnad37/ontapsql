@@ -173,6 +173,88 @@ function insertAtCursor(text) {
   ensureCaretVisible(ta);
 }
 
+function stripSqlStringsAndComments(sql) {
+  const out = [];
+  let inSingleQuote = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    const next = i + 1 < sql.length ? sql[i + 1] : "";
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out.push("\n");
+      } else {
+        out.push(" ");
+      }
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        out.push(" ", " ");
+        i += 1;
+      } else {
+        out.push(ch === "\n" ? "\n" : " ");
+      }
+      continue;
+    }
+
+    if (inSingleQuote) {
+      if (ch === "'" && next === "'") {
+        out.push(" ", " ");
+        i += 1;
+      } else if (ch === "'") {
+        inSingleQuote = false;
+        out.push(" ");
+      } else {
+        out.push(ch === "\n" ? "\n" : " ");
+      }
+      continue;
+    }
+
+    if (ch === "-" && next === "-") {
+      inLineComment = true;
+      out.push(" ", " ");
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlockComment = true;
+      out.push(" ", " ");
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingleQuote = true;
+      out.push(" ");
+      continue;
+    }
+    out.push(ch);
+  }
+
+  return out.join("");
+}
+
+function countChar(str, targetCh) {
+  let count = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === targetCh) count += 1;
+  }
+  return count;
+}
+
+function hasUnclosedBegin(sql) {
+  const cleaned = stripSqlStringsAndComments(sql);
+  const opens = (cleaned.match(/\b(?:BEGIN|CASE)\b/gi) || []).length;
+  const closes = (cleaned.match(/\bEND\b/gi) || []).length;
+  return opens > closes;
+}
+
 function handleSmartEnter() {
   const ta = els.sqlEditor;
   const val = ta.value;
@@ -182,7 +264,8 @@ function handleSmartEnter() {
   const currentLine = val.slice(lineStart, start);
   const leading = (currentLine.match(/^[ \t]*/) || [""])[0];
   const trimmed = currentLine.trimEnd();
-  const needsIndent = trimmed.endsWith("(") || /\bBEGIN$/i.test(trimmed);
+  const endsWithBegin = /\bBEGIN$/i.test(trimmed);
+  const needsIndent = trimmed.endsWith("(") || endsWithBegin;
   const nextIndent = leading + (needsIndent ? "    " : "");
 
   const prevScrollTop = ta.scrollTop;
@@ -191,6 +274,9 @@ function handleSmartEnter() {
   let insertText = "\n" + nextIndent;
   if (trimmed.endsWith("(") && val.slice(end).trimStart().startsWith(")")) {
     insertText = "\n" + nextIndent + "\n" + leading;
+  } else if (endsWithBegin && hasUnclosedBegin(val)) {
+    const endKw = /\bbegin$/.test(trimmed) ? "end" : "END";
+    insertText = "\n" + nextIndent + "\n" + leading + endKw;
   }
 
   ta.value = val.slice(0, start) + insertText + val.slice(end);
@@ -201,6 +287,127 @@ function handleSmartEnter() {
   saveCurrentCode();
   updateGutter();
   ensureCaretVisible(ta);
+}
+
+function handleAutoPairKey(e) {
+  if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return false;
+
+  const ta = els.sqlEditor;
+  const val = ta.value;
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+
+  const applyEdit = (nextVal, nextStart, nextEnd) => {
+    const prevScrollTop = ta.scrollTop;
+    const prevScrollLeft = ta.scrollLeft;
+    ta.value = nextVal;
+    ta.selectionStart = nextStart;
+    ta.selectionEnd = nextEnd;
+    ta.scrollTop = prevScrollTop;
+    ta.scrollLeft = prevScrollLeft;
+    if (typeof sqlAutocomplete !== "undefined" && sqlAutocomplete) {
+      sqlAutocomplete.close();
+    }
+    saveCurrentCode();
+    updateGutter();
+    ensureCaretVisible(ta);
+  };
+
+  if (e.key === "Backspace" && start === end && start > 0) {
+    const pair = val.slice(start - 1, start + 1);
+    if (pair === "()" || pair === "[]" || pair === "''") {
+      e.preventDefault();
+      applyEdit(
+        val.slice(0, start - 1) + val.slice(start + 1),
+        start - 1,
+        start - 1
+      );
+      return true;
+    }
+    return false;
+  }
+
+  if (e.key === "(" || e.key === "[") {
+    const openCh = e.key;
+    const closeCh = openCh === "(" ? ")" : "]";
+    if (start !== end) {
+      e.preventDefault();
+      const selected = val.slice(start, end);
+      applyEdit(
+        val.slice(0, start) + openCh + selected + closeCh + val.slice(end),
+        start + 1,
+        end + 1
+      );
+      return true;
+    }
+    const nextChar = val[end] || "";
+    const boundaryRe = openCh === "(" ? /[\s),;\]]/ : /[\s),;\].]/;
+    if (nextChar === "" || boundaryRe.test(nextChar)) {
+      e.preventDefault();
+      applyEdit(
+        val.slice(0, start) + openCh + closeCh + val.slice(end),
+        start + 1,
+        start + 1
+      );
+      return true;
+    }
+    return false;
+  }
+
+  if ((e.key === ")" || e.key === "]") && start === end && val[end] === e.key) {
+    const closeCh = e.key;
+    const openCh = closeCh === ")" ? "(" : "[";
+    const cleaned = stripSqlStringsAndComments(val);
+    if (countChar(cleaned, openCh) <= countChar(cleaned, closeCh)) {
+      e.preventDefault();
+      ta.selectionStart = ta.selectionEnd = start + 1;
+      if (typeof sqlAutocomplete !== "undefined" && sqlAutocomplete) {
+        sqlAutocomplete.close();
+      }
+      ensureCaretVisible(ta);
+      return true;
+    }
+    return false;
+  }
+
+  if (e.key === "'") {
+    if (start !== end) {
+      e.preventDefault();
+      const selected = val.slice(start, end);
+      applyEdit(
+        val.slice(0, start) + "'" + selected + "'" + val.slice(end),
+        start + 1,
+        end + 1
+      );
+      return true;
+    }
+    const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+    const quotesBefore = countChar(val.slice(lineStart, start), "'");
+    if (quotesBefore % 2 === 1) {
+      if (val[end] === "'") {
+        e.preventDefault();
+        ta.selectionStart = ta.selectionEnd = start + 1;
+        if (typeof sqlAutocomplete !== "undefined" && sqlAutocomplete) {
+          sqlAutocomplete.close();
+        }
+        ensureCaretVisible(ta);
+        return true;
+      }
+      return false;
+    }
+    const nextChar = val[end] || "";
+    if (nextChar === "" || /[\s),;\]]/.test(nextChar)) {
+      e.preventDefault();
+      applyEdit(
+        val.slice(0, start) + "''" + val.slice(end),
+        start + 1,
+        start + 1
+      );
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function outdentCurrentLine() {
@@ -888,6 +1095,8 @@ function bindEvents() {
     } else if (e.key === "Tab") {
       e.preventDefault();
       insertAtCursor("    ");
+    } else if (handleAutoPairKey(e)) {
+      return;
     }
   });
 
