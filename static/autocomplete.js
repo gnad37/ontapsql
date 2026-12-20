@@ -231,7 +231,7 @@
       }
     }
 
-    const refRe = /(?:FROM|JOIN|UPDATE|INTO|ALTER\s+TABLE)\s+\[?([A-Za-z_]\w*)\]?(?:\s+(?:AS\s+)?\[?([A-Za-z_]\w*)\]?)?/gi;
+    const refRe = /(?:FROM|JOIN|UPDATE|INTO|ALTER\s+TABLE)\s+\[?([A-Za-z_]\w*)\]?(?:[ \t]+(?:AS[ \t]+)?\[?([A-Za-z_]\w*)\]?)?/gi;
     while ((m = refRe.exec(cleaned)) !== null) {
       const sourceUpper = m[1].toUpperCase();
       const targetTbl =
@@ -261,8 +261,50 @@
   function scoreMatch(labelLower, prefixLower) {
     if (!prefixLower) return 100;
     if (labelLower.startsWith(prefixLower)) return 100;
-    if (prefixLower.length >= 2 && labelLower.includes(prefixLower)) return 30;
     return -1;
+  }
+
+  function isNamingPosition(beforeCaret, replaceStart) {
+    const preRaw = beforeCaret.slice(0, replaceStart);
+    if (preRaw.endsWith("@")) return true;
+
+    const lineStart = preRaw.lastIndexOf("\n") + 1;
+    const preLine = preRaw.slice(lineStart);
+
+    // Same-line table alias after FROM / JOIN / UPDATE / INTO (e.g. "FROM GIANGVIEN gv")
+    if (
+      /(?:^|[\s(])(?:FROM|JOIN|UPDATE|INTO)[ \t]+\[?[A-Za-z_]\w*\]?(?:[ \t]+AS)?[ \t]+$/i.test(
+        preLine
+      )
+    ) {
+      return true;
+    }
+
+    // Same-line subquery alias after ")" (e.g. ") t", ") AS dt_ok")
+    if (/\)(?:[ \t]+AS)?[ \t]+$/i.test(preLine)) {
+      return true;
+    }
+
+    // Same-line column/expression alias after "AS" (excluding trigger "FOR INSERT AS ...")
+    if (
+      /\S[ \t]+AS[ \t]+$/i.test(preLine) &&
+      !/\b(?:INSERT|UPDATE|DELETE)[ \t]+AS[ \t]+$/i.test(preLine)
+    ) {
+      return true;
+    }
+
+    // Same-line new trigger/database/constraint/CTE identifier
+    if (/\bCREATE[ \t]+(?:TRIGGER|DATABASE)[ \t]+$/i.test(preLine)) {
+      return true;
+    }
+    if (/\bCONSTRAINT[ \t]+$/i.test(preLine)) {
+      return true;
+    }
+    if (/^\s*WITH[ \t]+$/i.test(preLine)) {
+      return true;
+    }
+
+    return false;
   }
 
   function computeSuggestions(sql, caretPos, schemaTables, questionType, options) {
@@ -304,8 +346,6 @@
           score = 1000 - idx;
         } else if (nameLower.startsWith(colPrefixLower)) {
           score = 100 - idx * 0.01;
-        } else if (colPrefixLower.length >= 2 && nameLower.includes(colPrefixLower)) {
-          score = 40 - idx * 0.01;
         } else {
           return;
         }
@@ -328,8 +368,8 @@
 
       if (
         !manualTrigger &&
-        items.length === 1 &&
-        items[0].label.toLowerCase() === colPrefixLower
+        colPrefixLower &&
+        items.some((item) => item.label.toLowerCase() === colPrefixLower)
       ) {
         return null;
       }
@@ -357,6 +397,18 @@
       if (charBefore && !/[\s(,]/.test(charBefore)) {
         return null;
       }
+    }
+
+    if (!manualTrigger && isNamingPosition(beforeCaret, replaceStart)) {
+      return null;
+    }
+
+    if (
+      !manualTrigger &&
+      prefix &&
+      Object.prototype.hasOwnProperty.call(aliasMap, prefix.toUpperCase())
+    ) {
+      return null;
     }
 
     const prefixLower = prefix.toLowerCase();
@@ -521,8 +573,8 @@
 
     if (
       !manualTrigger &&
-      scored.length === 1 &&
-      scored[0].label.toLowerCase() === prefixLower
+      prefixLower &&
+      scored.some((item) => item.label.toLowerCase() === prefixLower)
     ) {
       return null;
     }
