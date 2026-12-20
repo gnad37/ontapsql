@@ -127,6 +127,39 @@ function updateGutter() {
   els.editorGutter.scrollTop = els.sqlEditor.scrollTop;
 }
 
+function ensureCaretVisible(ta) {
+  const cs =
+    typeof window !== "undefined" && window.getComputedStyle
+      ? window.getComputedStyle(ta)
+      : {};
+  const lineHeight =
+    parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) || 13.5) * 1.5 || 20.25;
+  const padTop = parseFloat(cs.paddingTop) || 12;
+  const padBottom = parseFloat(cs.paddingBottom) || 12;
+
+  const lineIndex = ta.value.slice(0, ta.selectionStart).split("\n").length - 1;
+  const caretTop = padTop + lineIndex * lineHeight;
+  const caretBottom = caretTop + lineHeight + padBottom;
+
+  if (ta.clientHeight > 0) {
+    if (caretBottom > ta.scrollTop + ta.clientHeight) {
+      ta.scrollTop = caretBottom - ta.clientHeight;
+    } else if (caretTop < ta.scrollTop + padTop) {
+      ta.scrollTop = Math.max(0, caretTop - padTop);
+    }
+  }
+
+  const lineStart = ta.value.lastIndexOf("\n", ta.selectionStart - 1) + 1;
+  const col = ta.selectionStart - lineStart;
+  if (col <= 16 && ta.scrollLeft > 0) {
+    ta.scrollLeft = 0;
+  }
+
+  if (els && els.editorGutter) {
+    els.editorGutter.scrollTop = ta.scrollTop;
+  }
+}
+
 function insertAtCursor(text) {
   const ta = els.sqlEditor;
   const start = ta.selectionStart;
@@ -137,6 +170,7 @@ function insertAtCursor(text) {
   ta.focus();
   saveCurrentCode();
   updateGutter();
+  ensureCaretVisible(ta);
 }
 
 function handleSmartEnter() {
@@ -166,6 +200,7 @@ function handleSmartEnter() {
   ta.scrollLeft = prevScrollLeft;
   saveCurrentCode();
   updateGutter();
+  ensureCaretVisible(ta);
 }
 
 function outdentCurrentLine() {
@@ -201,6 +236,7 @@ function outdentCurrentLine() {
   ta.scrollLeft = prevScrollLeft;
   saveCurrentCode();
   updateGutter();
+  ensureCaretVisible(ta);
 }
 
 function saveCurrentCode() {
@@ -760,6 +796,7 @@ function bindEvents() {
       onAccept: () => {
         saveCurrentCode();
         updateGutter();
+        ensureCaretVisible(els.sqlEditor);
       },
     });
   }

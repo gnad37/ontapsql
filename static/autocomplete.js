@@ -8,6 +8,7 @@
     "SELECT", "AND", "OR", "FOR", "AFTER", "AS", "BEGIN", "END", "GO", "INTO",
     "FROM", "UPDATE", "DELETE", "INSERT", "TOP", "DISTINCT", "WITH", "CHECK",
     "CONSTRAINT", "PRIMARY", "FOREIGN", "REFERENCES", "NOT", "NULL", "IF",
+    "ADD", "ALTER", "TABLE",
   ]);
 
   const TABLE_CLAUSE_WORDS = new Set([
@@ -230,7 +231,7 @@
       }
     }
 
-    const refRe = /(?:FROM|JOIN|UPDATE|INTO)\s+\[?([A-Za-z_]\w*)\]?(?:\s+(?:AS\s+)?\[?([A-Za-z_]\w*)\]?)?/gi;
+    const refRe = /(?:FROM|JOIN|UPDATE|INTO|ALTER\s+TABLE)\s+\[?([A-Za-z_]\w*)\]?(?:\s+(?:AS\s+)?\[?([A-Za-z_]\w*)\]?)?/gi;
     while ((m = refRe.exec(cleaned)) !== null) {
       const sourceUpper = m[1].toUpperCase();
       const targetTbl =
@@ -266,6 +267,7 @@
 
   function computeSuggestions(sql, caretPos, schemaTables, questionType, options) {
     const manualTrigger = Boolean(options && options.manualTrigger);
+    const allowSchemaColumns = questionType !== "ddl";
     const pos = Math.max(0, Math.min(caretPos, sql.length));
 
     if (isInsideStringOrComment(sql, pos)) {
@@ -281,10 +283,15 @@
     // Mode 1: Dot completion (<TableOrAlias>. or <TableOrAlias>.<colPrefix>)
     const dotMatch = beforeCaret.match(/([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z0-9_]*)$/);
     if (dotMatch) {
+      if (!allowSchemaColumns) {
+        return null;
+      }
       const qualifierUpper = dotMatch[1].toUpperCase();
       const colPrefix = dotMatch[2] || "";
       const colPrefixLower = colPrefix.toLowerCase();
-      const targetTbl = tablesByUpper[qualifierUpper] || aliasMap[qualifierUpper];
+      const targetTbl =
+        aliasMap[qualifierUpper] ||
+        (referencedTables.has(qualifierUpper) ? tablesByUpper[qualifierUpper] : null);
       if (!targetTbl || !Array.isArray(targetTbl.columns)) {
         return null;
       }
@@ -425,6 +432,9 @@
 
       const tblUpper = tbl.table.toUpperCase();
       const tblReferenced = referencedTables.has(tblUpper);
+      if (!allowSchemaColumns || !tblReferenced) {
+        continue;
+      }
       for (const col of tbl.columns || []) {
         const colKey = col.name.toUpperCase();
         const existing = colAggMap.get(colKey);
