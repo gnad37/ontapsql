@@ -62,9 +62,9 @@ def assert_no_leaked_ddl_sandboxes() -> None:
         assert not users, f"Leaked ddl_u_* users in {ds.DB_NAME}: {users}"
 
 
-def assert_all_90_pass() -> None:
-    print("=== 1. Testing ALL 90 Reference Solutions (10 exams x 9 questions) ===")
-    assert len(ALL_EXAMS) == 10, f"Expected 10 exams, got {len(ALL_EXAMS)}"
+def assert_all_100_pass() -> None:
+    print("=== 1. Testing ALL 100 Reference Solutions (10x9 + 1x10 questions) ===")
+    assert len(ALL_EXAMS) == 11, f"Expected 11 exams, got {len(ALL_EXAMS)}"
     total_q = 0
     for exam in ALL_EXAMS:
         exam_score = 0.0
@@ -91,7 +91,7 @@ def assert_all_90_pass() -> None:
             exam_score += res["score"]
         assert abs(exam_score - 10.0) < 1e-6, f"{exam['id']} score = {exam_score}"
         print(f"  => {exam['id']} TOTAL SCORE: {exam_score:.1f} / 10.0\n")
-    assert total_q == 90, f"Expected 90 questions, got {total_q}"
+    assert total_q == 100, f"Expected 100 questions, got {total_q}"
     assert_no_leaked_ddl_sandboxes()
 
 
@@ -518,6 +518,165 @@ def assert_negative_regressions() -> None:
     assert not r["passed"], "INNER JOIN missing 0-loan staff NV004 should fail qltv_402 3.4!"
     print("  [OK] Caught INNER JOIN missing 0-loan staff in qltv_402 3.4")
 
+    # 8 targeted trap regressions for ĐỀ 601 (qldt_601)
+    trap_601_q1_no_null = """
+    CREATE TRIGGER TRG_601_Q1_NO_NULL
+    ON KETQUAHP
+    FOR INSERT, UPDATE
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+            FROM inserted i
+            WHERE (i.DiemThi >= 5 AND i.KetQua <> N'Đạt')
+               OR (i.DiemThi < 5 AND i.KetQua <> N'Không đạt')
+        )
+        BEGIN
+            RAISERROR(N'Lỗi kết quả thi', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qldt_601", "1", trap_601_q1_no_null)
+    assert not r["passed"], "Missing IS NULL check should fail qldt_601 Câu 1!"
+    print("  [OK] Caught missing IS NULL check in qldt_601 Câu 1")
+
+    trap_601_q2_no_isnull = """
+    CREATE TRIGGER TRG_601_Q2_NO_ISNULL
+    ON KETQUAHP
+    FOR INSERT, UPDATE, DELETE
+    AS
+    BEGIN
+        UPDATE sv
+        SET sv.TongTinChi = (
+            SELECT SUM(hp.SoTC)
+            FROM HOCPHAN hp
+            WHERE hp.MaHP IN (
+                SELECT lhp.MaHP
+                FROM KETQUAHP kq
+                JOIN LOPHOCPHAN lhp ON kq.MaLHP = lhp.MaLHP
+                WHERE kq.MaSV = sv.MaSV AND kq.DiemThi >= 5
+            )
+        )
+        FROM SINHVIEN sv
+        WHERE sv.MaSV IN (SELECT MaSV FROM inserted UNION SELECT MaSV FROM deleted);
+    END;
+    """
+    r = grade_question("qldt_601", "2", trap_601_q2_no_isnull)
+    assert not r["passed"], "Missing ISNULL(..., 0) should fail qldt_601 Câu 2!"
+    print("  [OK] Caught missing ISNULL(..., 0) in qldt_601 Câu 2")
+
+    trap_601_q3_block_gv002 = """
+    CREATE TRIGGER TRG_601_Q3_BLOCK_GV002
+    ON GIANGVIEN
+    FOR UPDATE
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+            FROM inserted i
+            LEFT JOIN LOPHOCPHAN lhp ON i.MaGV = lhp.MaGV
+            LEFT JOIN HOCPHAN hp ON lhp.MaHP = hp.MaHP
+            WHERE i.MaKhoa <> hp.MaKhoa OR lhp.MaLHP IS NULL
+        )
+        BEGIN
+            RAISERROR(N'Không được chuyển khoa GV', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qldt_601", "3", trap_601_q3_block_gv002)
+    assert not r["passed"], "Blocking 0-class lecturer GV002 should fail qldt_601 Câu 3!"
+    print("  [OK] Caught false-blocking GV002 in qldt_601 Câu 3")
+
+    trap_601_q4_no_sem_group = """
+    CREATE TRIGGER TRG_601_Q4_NO_SEM
+    ON KETQUAHP
+    FOR INSERT, UPDATE
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+            FROM (SELECT DISTINCT MaSV FROM inserted) i
+            JOIN KETQUAHP kq ON kq.MaSV = i.MaSV
+            JOIN LOPHOCPHAN lhp ON kq.MaLHP = lhp.MaLHP
+            JOIN HOCPHAN hp ON lhp.MaHP = hp.MaHP
+            GROUP BY i.MaSV
+            HAVING SUM(hp.SoTC) > 12
+        )
+        BEGIN
+            RAISERROR(N'Quá 12 TC', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qldt_601", "4", trap_601_q4_no_sem_group)
+    assert not r["passed"], "Missing (HocKy, NamHoc) grouping should fail qldt_601 Câu 4!"
+    print("  [OK] Caught missing (HocKy, NamHoc) grouping in qldt_601 Câu 4")
+
+    trap_601_q5_single_khoabm = """
+    SELECT DISTINCT gv.MaGV, gv.HoTenGV, sv.MaSV, sv.HoTenSV
+    FROM KETQUAHP kq
+    JOIN LOPHOCPHAN lhp ON kq.MaLHP = lhp.MaLHP
+    JOIN GIANGVIEN gv ON lhp.MaGV = gv.MaGV
+    JOIN SINHVIEN sv ON kq.MaSV = sv.MaSV
+    JOIN KHOABM k ON gv.MaKhoa = k.MaKhoa AND sv.MaKhoa = k.MaKhoa
+    WHERE lhp.NamHoc = 2024
+      AND k.TenKhoa = N'Hệ thống thông tin';
+    """
+    r = grade_question("qldt_601", "5", trap_601_q5_single_khoabm)
+    assert not r["passed"], "Single KHOABM join should fail qldt_601 Câu 5!"
+    print("  [OK] Caught single KHOABM join in qldt_601 Câu 5")
+
+    trap_601_q6_no_distinct = """
+    SELECT gv.MaGV, gv.HoTenGV, COUNT(t.MaSV) AS SoSVKhacNhau
+    FROM GIANGVIEN gv
+    LEFT JOIN (
+        SELECT lhp.MaGV, kq.MaSV
+        FROM LOPHOCPHAN lhp
+        JOIN KETQUAHP kq ON lhp.MaLHP = kq.MaLHP
+        WHERE lhp.NamHoc = 2024
+    ) t ON gv.MaGV = t.MaGV
+    GROUP BY gv.MaGV, gv.HoTenGV;
+    """
+    r = grade_question("qldt_601", "6", trap_601_q6_no_distinct)
+    assert not r["passed"], "COUNT without DISTINCT should fail qldt_601 Câu 6!"
+    print("  [OK] Caught missing DISTINCT in COUNT(t.MaSV) for qldt_601 Câu 6")
+
+    trap_601_q8_missing_sv_faculty = """
+    SELECT hp.MaHP, hp.TenHP
+    FROM HOCPHAN hp
+    JOIN LOPHOCPHAN lhp ON hp.MaHP = lhp.MaHP
+    JOIN KETQUAHP kq ON lhp.MaLHP = kq.MaLHP
+    JOIN SINHVIEN sv ON kq.MaSV = sv.MaSV
+    WHERE kq.DiemThi >= 5
+    GROUP BY hp.MaHP, hp.TenHP
+    HAVING COUNT(DISTINCT sv.MaSV) = (
+        SELECT COUNT(*)
+        FROM SINHVIEN sv2
+        JOIN KHOABM k2 ON sv2.MaKhoa = k2.MaKhoa
+        WHERE k2.TenKhoa = N'Hệ thống thông tin'
+    );
+    """
+    r = grade_question("qldt_601", "8", trap_601_q8_missing_sv_faculty)
+    assert not r["passed"], "Missing outer sv faculty filter should leak HP002 and fail qldt_601 Câu 8!"
+    print("  [OK] Caught missing outer sv faculty filter in qldt_601 Câu 8")
+
+    trap_601_q9_inner_join = """
+    SELECT TOP 1 WITH TIES k.MaKhoa, k.TenKhoa
+    FROM KHOABM k
+    JOIN HOCPHAN hp ON k.MaKhoa = hp.MaKhoa
+    JOIN LOPHOCPHAN lhp ON hp.MaHP = lhp.MaHP
+    JOIN KETQUAHP kq ON lhp.MaLHP = kq.MaLHP
+    WHERE lhp.NamHoc = 2024
+      AND kq.DiemThi >= 5
+    GROUP BY k.MaKhoa, k.TenKhoa
+    ORDER BY COUNT(kq.MaSV) ASC;
+    """
+    r = grade_question("qldt_601", "9", trap_601_q9_inner_join)
+    assert not r["passed"], "INNER JOIN missing KTMT (0 passed) should fail qldt_601 Câu 9!"
+    print("  [OK] Caught INNER JOIN missing 0-count KTMT in qldt_601 Câu 9")
+
     assert_no_leaked_ddl_sandboxes()
     print("  [OK] Verified zero leaked ddl_* schemas or ddl_u_* users!\n")
 
@@ -604,8 +763,12 @@ def assert_vercel_and_cloud_compat() -> None:
             assert h["ok"] is False and h["needs_setup"] is True, h
 
             ex = client.get("/api/exams").json()
-            assert len(ex["exams"]) == 10
-            assert all(abs(e["total_points"] - 10.0) < 1e-6 and len(e["questions"]) == 9 for e in ex["exams"]), ex
+            assert len(ex["exams"]) == 11
+            assert all(
+                abs(e["total_points"] - 10.0) < 1e-6
+                and len(e["questions"]) == (10 if e["id"] == "qldt_601" else 9)
+                for e in ex["exams"]
+            ), ex
 
             sc = client.get("/api/schema/qlpt").json()
             assert sc["db_not_configured"] is True and len(sc["schema"]) == 6, sc
@@ -642,7 +805,7 @@ def main() -> int:
     before_personal = snapshot_personal_dbs()
     init_all_practice_databases()
 
-    assert_all_90_pass()
+    assert_all_100_pass()
     assert_validation_style_triggers_pass()
     assert_negative_regressions()
     assert_api_endpoints()

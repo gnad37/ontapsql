@@ -1,12 +1,13 @@
-"""Registry of all 10 UIT-format SQL practice exams."""
+"""Registry of all 11 UIT-format SQL practice exams."""
 
+from .boss_exam import EXAMS_BOSS
 from .qldt_exams import EXAMS_QLDT
 from .qlkb_exams import EXAMS_QLKB
 from .qlpt_exams import EXAMS_QLPT
 from .qlsc_exams import EXAMS_QLSC
 from .qltv_exams import EXAMS_QLTV
 
-ALL_EXAMS = EXAMS_QLPT + EXAMS_QLKB + EXAMS_QLSC + EXAMS_QLTV + EXAMS_QLDT
+ALL_EXAMS = EXAMS_QLPT + EXAMS_QLKB + EXAMS_QLSC + EXAMS_QLTV + EXAMS_QLDT + EXAMS_BOSS
 EXAMS_BY_ID = {exam["id"]: exam for exam in ALL_EXAMS}
 
 
