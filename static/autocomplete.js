@@ -231,9 +231,10 @@
       }
     }
 
-    const refRe = /(?:FROM|JOIN|UPDATE|INTO|ALTER\s+TABLE)\s+\[?([A-Za-z_]\w*)\]?(?:[ \t]+(?:AS[ \t]+)?\[?([A-Za-z_]\w*)\]?)?/gi;
+    const refRe = /\b(FROM|JOIN|UPDATE|INTO|ALTER\s+TABLE)\s+\[?([A-Za-z_]\w*)\]?(?:[ \t]+(?:AS[ \t]+)?\[?([A-Za-z_]\w*)\]?)?/gi;
     while ((m = refRe.exec(cleaned)) !== null) {
-      const sourceUpper = m[1].toUpperCase();
+      const clauseUpper = m[1].toUpperCase().replace(/\s+/g, " ");
+      const sourceUpper = m[2].toUpperCase();
       const targetTbl =
         tablesByUpper[sourceUpper] ||
         (sourceUpper === "INSERTED" || sourceUpper === "DELETED"
@@ -242,9 +243,10 @@
       if (!targetTbl) continue;
 
       referencedTables.add(targetTbl.table.toUpperCase());
-      const candidateAlias = m[2];
+      const candidateAlias = m[3];
       if (candidateAlias) {
-        if (RESERVED_KEYWORDS.has(candidateAlias.toUpperCase())) {
+        const allowsInlineAlias = clauseUpper === "FROM" || clauseUpper === "JOIN";
+        if (!allowsInlineAlias || RESERVED_KEYWORDS.has(candidateAlias.toUpperCase())) {
           const rewindAt = m[0].lastIndexOf(candidateAlias);
           if (rewindAt > 0) {
             refRe.lastIndex = m.index + rewindAt;
@@ -264,6 +266,36 @@
     return -1;
   }
 
+  function findMatchingOpenParen(maskedText, closeIdx) {
+    let depth = 0;
+    for (let i = closeIdx; i >= 0; i--) {
+      const ch = maskedText[i];
+      if (ch === ")") {
+        depth += 1;
+      } else if (ch === "(") {
+        depth -= 1;
+        if (depth === 0) return i;
+      }
+    }
+    return -1;
+  }
+
+  function isDerivedTableCloseParen(beforeCaret, replaceStart) {
+    const maskedPre = scanSqlStringsAndComments(beforeCaret, replaceStart).maskedText;
+    const closeIdx = maskedPre.lastIndexOf(")");
+    if (closeIdx < 0) return false;
+    if (maskedPre.slice(closeIdx + 1).trim() !== "") return false;
+
+    const openIdx = findMatchingOpenParen(maskedPre, closeIdx);
+    if (openIdx < 0) return false;
+
+    const inside = maskedPre.slice(openIdx + 1, closeIdx);
+    if (!/^\s*\(*\s*SELECT\b/i.test(inside)) return false;
+
+    const beforeOpen = maskedPre.slice(0, openIdx).trimEnd();
+    return /(?:^|[\s(])(?:FROM|JOIN|APPLY)$/i.test(beforeOpen);
+  }
+
   function isNamingPosition(beforeCaret, replaceStart) {
     const preRaw = beforeCaret.slice(0, replaceStart);
     if (preRaw.endsWith("@")) return true;
@@ -271,24 +303,25 @@
     const lineStart = preRaw.lastIndexOf("\n") + 1;
     const preLine = preRaw.slice(lineStart);
 
-    // Same-line table alias after FROM / JOIN / UPDATE / INTO (e.g. "FROM GIANGVIEN gv")
+    // Same-line table alias after FROM / JOIN (e.g. "FROM GIANGVIEN gv")
     if (
-      /(?:^|[\s(])(?:FROM|JOIN|UPDATE|INTO)[ \t]+\[?[A-Za-z_]\w*\]?(?:[ \t]+AS)?[ \t]+$/i.test(
+      /(?:^|[\s(])(?:FROM|JOIN)[ \t]+\[?[A-Za-z_]\w*\]?(?:[ \t]+AS)?[ \t]+$/i.test(
         preLine
       )
     ) {
       return true;
     }
 
-    // Same-line subquery alias after ")" (e.g. ") t", ") AS dt_ok")
-    if (/\)(?:[ \t]+AS)?[ \t]+$/i.test(preLine)) {
+    // Same-line derived-table alias after ")" in FROM/JOIN/APPLY subquery (e.g. ") t", ") dt")
+    if (/\)[ \t]+$/i.test(preLine) && isDerivedTableCloseParen(beforeCaret, replaceStart)) {
       return true;
     }
 
-    // Same-line column/expression alias after "AS" (excluding trigger "FOR INSERT AS ...")
+    // Same-line column/expression alias after "AS" (excluding trigger "FOR INSERT AS ..." and "CAST(x AS type)")
     if (
       /\S[ \t]+AS[ \t]+$/i.test(preLine) &&
-      !/\b(?:INSERT|UPDATE|DELETE)[ \t]+AS[ \t]+$/i.test(preLine)
+      !/\b(?:INSERT|UPDATE|DELETE)[ \t]+AS[ \t]+$/i.test(preLine) &&
+      !/\bCAST[ \t]*\([^)]*\S[ \t]+AS[ \t]+$/i.test(preLine)
     ) {
       return true;
     }
@@ -574,7 +607,7 @@
     if (
       !manualTrigger &&
       prefixLower &&
-      scored.some((item) => item.label.toLowerCase() === prefixLower)
+      scored[0].label.toLowerCase() === prefixLower
     ) {
       return null;
     }
