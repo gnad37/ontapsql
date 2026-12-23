@@ -62,9 +62,9 @@ def assert_no_leaked_ddl_sandboxes() -> None:
         assert not users, f"Leaked ddl_u_* users in {ds.DB_NAME}: {users}"
 
 
-def assert_all_100_pass() -> None:
-    print("=== 1. Testing ALL 100 Reference Solutions (10x9 + 1x10 questions) ===")
-    assert len(ALL_EXAMS) == 11, f"Expected 11 exams, got {len(ALL_EXAMS)}"
+def assert_all_109_pass() -> None:
+    print("=== 1. Testing ALL 109 Reference Solutions (11x9 + 1x10 questions) ===")
+    assert len(ALL_EXAMS) == 12, f"Expected 12 exams, got {len(ALL_EXAMS)}"
     total_q = 0
     for exam in ALL_EXAMS:
         exam_score = 0.0
@@ -91,7 +91,7 @@ def assert_all_100_pass() -> None:
             exam_score += res["score"]
         assert abs(exam_score - 10.0) < 1e-6, f"{exam['id']} score = {exam_score}"
         print(f"  => {exam['id']} TOTAL SCORE: {exam_score:.1f} / 10.0\n")
-    assert total_q == 100, f"Expected 100 questions, got {total_q}"
+    assert total_q == 109, f"Expected 109 questions, got {total_q}"
     assert_no_leaked_ddl_sandboxes()
 
 
@@ -677,6 +677,105 @@ def assert_negative_regressions() -> None:
     assert not r["passed"], "INNER JOIN missing KTMT (0 passed) should fail qldt_601 Câu 9!"
     print("  [OK] Caught INNER JOIN missing 0-count KTMT in qldt_601 Câu 9")
 
+    # 6 targeted regressions + schema isolation check for ĐỀ 701 (qlks_701)
+    r = grade_question(
+        "qlks_701",
+        "2.1",
+        "ALTER TABLE PHONG ADD CONSTRAINT CK_BAD_701_21 CHECK (GiaPhong > 500000);",
+    )
+    assert not r["passed"], "CHECK (GiaPhong > 500000) blocking Standard should fail qlks_701 2.1!"
+    print("  [OK] Caught CHECK blocking non-Deluxe Standard room in qlks_701 2.1")
+
+    r = grade_question(
+        "qlks_701",
+        "2.2",
+        "ALTER TABLE KHACHHANG ADD CONSTRAINT CK_BAD_701_22 CHECK (Email LIKE '%@%');",
+    )
+    assert not r["passed"], "CHECK missing IS NOT NULL should fail qlks_701 2.2!"
+    print("  [OK] Caught CHECK missing IS NOT NULL on Email in qlks_701 2.2")
+
+    trap_701_q23_strict = """
+    CREATE TRIGGER TRG_BAD_701_23
+    ON CTDICHVU
+    AFTER INSERT, UPDATE
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+            FROM inserted i
+            JOIN DATPHONG dp ON i.MaDatPhong = dp.MaDatPhong
+            WHERE i.NgaySuDung <= dp.NgayCheckIn
+               OR i.NgaySuDung >= dp.NgayCheckOut
+        )
+        BEGIN
+            RAISERROR(N'Lỗi ngày sử dụng', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qlks_701", "2.3", trap_701_q23_strict)
+    assert not r["passed"], "Strict <= / >= blocking NgayCheckIn boundary should fail qlks_701 2.3!"
+    print("  [OK] Caught <= / >= off-by-one bug in qlks_701 2.3")
+
+    trap_701_q32_no_distinct = """
+    SELECT p.MaPH, p.LoaiPhong, COUNT(dpt.MaKH) AS SoKhachDat
+    FROM PHONG p
+    LEFT JOIN (
+        SELECT dp.MaPH, dp.MaKH
+        FROM DATPHONG dp
+        JOIN THANHTOAN tt ON dp.MaDatPhong = tt.MaDatPhong
+        WHERE tt.TTThanhToan = N'Đã thanh toán'
+          AND MONTH(dp.NgayDat) IN (1, 2, 3, 4, 5, 6)
+          AND YEAR(dp.NgayDat) = 2025
+    ) dpt ON p.MaPH = dpt.MaPH
+    GROUP BY p.MaPH, p.LoaiPhong;
+    """
+    r = grade_question("qlks_701", "3.2", trap_701_q32_no_distinct)
+    assert not r["passed"], "COUNT without DISTINCT should fail qlks_701 3.2!"
+    print("  [OK] Caught missing DISTINCT in COUNT(dpt.MaKH) for qlks_701 3.2")
+
+    trap_701_q35_no_distinct = """
+    SELECT dv.MaDV, dv.TenDV
+    FROM DICHVU dv
+    JOIN CTDICHVU ctdv ON dv.MaDV = ctdv.MaDV
+    JOIN DATPHONG dp ON ctdv.MaDatPhong = dp.MaDatPhong
+    WHERE dp.TrangThai = N'Đã xác nhận'
+      AND dv.TenDV <> N'Massage'
+      AND dp.MaPH IN (
+          SELECT TOP 3 dp2.MaPH
+          FROM DATPHONG dp2
+          JOIN CTDICHVU ctdv2 ON dp2.MaDatPhong = ctdv2.MaDatPhong
+          WHERE dp2.TrangThai = N'Đã xác nhận'
+          GROUP BY dp2.MaPH
+          ORDER BY SUM(ctdv2.ThanhTien) DESC
+      )
+    GROUP BY dv.MaDV, dv.TenDV
+    HAVING COUNT(dp.MaPH) = 3;
+    """
+    r = grade_question("qlks_701", "3.5", trap_701_q35_no_distinct)
+    assert not r["passed"], "Missing DISTINCT in HAVING COUNT(dp.MaPH) = 3 should leak DV004 and fail qlks_701 3.5!"
+    print("  [OK] Caught missing DISTINCT leaking DV004 in qlks_701 3.5")
+
+    trap_701_q35_no_top3 = """
+    SELECT dv.MaDV, dv.TenDV
+    FROM DICHVU dv
+    JOIN CTDICHVU ctdv ON dv.MaDV = ctdv.MaDV
+    JOIN DATPHONG dp ON ctdv.MaDatPhong = dp.MaDatPhong
+    WHERE dp.TrangThai = N'Đã xác nhận'
+      AND dv.TenDV <> N'Massage'
+    GROUP BY dv.MaDV, dv.TenDV
+    HAVING COUNT(DISTINCT dp.MaPH) = 3;
+    """
+    r = grade_question("qlks_701", "3.5", trap_701_q35_no_top3)
+    assert not r["passed"], "Missing TOP 3 filter should leak DV005 and fail qlks_701 3.5!"
+    print("  [OK] Caught missing TOP 3 filter leaking DV005 in qlks_701 3.5")
+
+    prev_qlks_dv = run_preview_query("qlks", "SELECT TenDV FROM DICHVU")
+    assert prev_qlks_dv["ok"] and any(row[0] == "Spa" for row in prev_qlks_dv["rows"]), prev_qlks_dv
+    prev_qlks_pt = run_preview_query("qlks", "SELECT * FROM PHONGTRO")
+    assert prev_qlks_pt["ok"] is False, f"qlks schema leaked dbo.PHONGTRO: {prev_qlks_pt}"
+    print("  [OK] Verified qlks schema isolation (reads qlks.DICHVU Spa, blocks PHONGTRO)")
+
     assert_no_leaked_ddl_sandboxes()
     print("  [OK] Verified zero leaked ddl_* schemas or ddl_u_* users!\n")
 
@@ -684,12 +783,15 @@ def assert_negative_regressions() -> None:
 def assert_api_endpoints() -> None:
     print("=== 4. Testing FastAPI Endpoints via TestClient ===")
     with TestClient(app) as client:
-        for path in ["/", "/api/health", "/api/exams", "/api/schema/qlpt", "/api/schema/qlkb", "/api/schema/qlsc", "/api/schema/qltv", "/api/schema/qldt"]:
+        for path in ["/", "/api/health", "/api/exams", "/api/schema/qlpt", "/api/schema/qlkb", "/api/schema/qlsc", "/api/schema/qltv", "/api/schema/qldt", "/api/schema/qlks"]:
             resp = client.get(path)
             assert resp.status_code == 200, f"GET {path} -> {resp.status_code}"
 
         health = client.get("/api/health").json()
-        assert health["ok"] and len(health["practice_databases"]) == 5, health
+        assert health["ok"] and len(health["practice_databases"]) == 6, health
+
+        qlks_schema = client.get("/api/schema/qlks").json()
+        assert len(qlks_schema["tables"]) == 6 and all(t["row_count"] > 0 for t in qlks_schema["tables"]), qlks_schema
 
         run_resp = client.post(
             "/api/run",
@@ -720,6 +822,9 @@ def assert_api_endpoints() -> None:
 
         reset_resp = client.post("/api/reset/qlsc").json()
         assert reset_resp["ok"], reset_resp
+
+        reset_qlks = client.post("/api/reset/qlks").json()
+        assert reset_qlks["ok"], reset_qlks
     print("  [PASS] All FastAPI endpoints returned HTTP 200 and valid results!\n")
 
 
@@ -763,7 +868,7 @@ def assert_vercel_and_cloud_compat() -> None:
             assert h["ok"] is False and h["needs_setup"] is True, h
 
             ex = client.get("/api/exams").json()
-            assert len(ex["exams"]) == 11
+            assert len(ex["exams"]) == 12
             assert all(
                 abs(e["total_points"] - 10.0) < 1e-6
                 and len(e["questions"]) == (10 if e["id"] == "qldt_601" else 9)
@@ -805,7 +910,7 @@ def main() -> int:
     before_personal = snapshot_personal_dbs()
     init_all_practice_databases()
 
-    assert_all_100_pass()
+    assert_all_109_pass()
     assert_validation_style_triggers_pass()
     assert_negative_regressions()
     assert_api_endpoints()

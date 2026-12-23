@@ -1,6 +1,6 @@
 """Practice datasets registry (UIT_PRACTICE_*)."""
 
-from . import qldt, qlkb, qlpt, qlsc, qltv
+from . import qldt, qlkb, qlks, qlpt, qlsc, qltv
 
 DATASETS = {
     "qlpt": qlpt,
@@ -8,4 +8,5 @@ DATASETS = {
     "qlsc": qlsc,
     "qltv": qltv,
     "qldt": qldt,
+    "qlks": qlks,
 }

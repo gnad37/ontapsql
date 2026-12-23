@@ -86,6 +86,72 @@ def resolve_database_name(default_db_name: str) -> str:
     return default_db_name
 
 
+def get_dataset_schema(dataset: Any) -> str:
+    """Return the SQL Server schema name assigned to a dataset (defaults to 'dbo')."""
+    return getattr(dataset, "SCHEMA_NAME", "dbo") or "dbo"
+
+
+def schema_user_name(schema_name: str) -> str:
+    """Return the isolated SQL principal name owning a non-dbo dataset schema."""
+    return f"ds_u_{schema_name}"
+
+
+def ensure_schema_principal(conn: Any, schema_name: str) -> str:
+    """Idempotently ensure a non-dbo dataset schema and its isolated owner user exist."""
+    user_name = schema_user_name(schema_name)
+    if schema_name.lower() == "dbo":
+        return "dbo"
+
+    cur = conn.cursor()
+    try:
+        statements = (
+            f"IF DATABASE_PRINCIPAL_ID('{user_name}') IS NULL CREATE USER [{user_name}] WITHOUT LOGIN",
+            f"IF SCHEMA_ID('{schema_name}') IS NULL EXEC('CREATE SCHEMA [{schema_name}] AUTHORIZATION [{user_name}]')",
+            f"ALTER AUTHORIZATION ON SCHEMA::[{schema_name}] TO [{user_name}]",
+            f"ALTER USER [{user_name}] WITH DEFAULT_SCHEMA = [{schema_name}]",
+            f"GRANT CREATE TABLE TO [{user_name}]",
+            f"DENY SELECT, INSERT, UPDATE, DELETE, ALTER, REFERENCES ON SCHEMA::[dbo] TO [{user_name}]",
+        )
+        for stmt in statements:
+            cur.execute(stmt)
+            while cur.nextset():
+                pass
+    finally:
+        cur.close()
+    return user_name
+
+
+def impersonate_schema_if_needed(conn: Any, schema_name: str) -> bool:
+    """Switch execution context to the dataset schema owner when schema_name != 'dbo'."""
+    if schema_name.lower() == "dbo":
+        return False
+    user_name = schema_user_name(schema_name)
+    cur = conn.cursor()
+    try:
+        cur.execute(f"EXECUTE AS USER = '{user_name}'")
+        while cur.nextset():
+            pass
+    finally:
+        cur.close()
+    return True
+
+
+def revert_impersonation(conn: Any, impersonated: bool) -> None:
+    """Revert EXECUTE AS USER context when active."""
+    if not impersonated:
+        return
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute("REVERT")
+            while cur.nextset():
+                pass
+        finally:
+            cur.close()
+    except Exception:
+        pass
+
+
 def get_odbc_driver() -> str:
     """Return the preferred installed SQL Server ODBC driver name for local Windows mode."""
     if pyodbc is None:
@@ -165,6 +231,7 @@ def _strip_comments_for_inspection(sql: str) -> str:
 def sanitize_student_sql(
     sql: str,
     allow_create_db: bool = False,
+    strip_dbo_prefix: bool = False,
 ) -> tuple[str, list[str]]:
     """Validate SQL against dangerous server commands and strip USE/sandbox statements."""
     if not sql or not sql.strip():
@@ -194,11 +261,11 @@ def sanitize_student_sql(
                 "Đã tự động bỏ qua câu lệnh CREATE DATABASE ... (hệ thống tự tạo không gian riêng để chấm các bảng của bạn)."
             )
 
-        if DBO_PREFIX_RE.search(normalized):
-            normalized = DBO_PREFIX_RE.sub("", normalized)
-            warnings.append(
-                "Đã tự động bỏ tiền tố schema dbo. để các bảng được tạo an toàn trong vùng cách ly."
-            )
+    if (allow_create_db or strip_dbo_prefix) and DBO_PREFIX_RE.search(normalized):
+        normalized = DBO_PREFIX_RE.sub("", normalized)
+        warnings.append(
+            "Đã tự động bỏ tiền tố schema dbo. để các bảng được tạo an toàn trong vùng cách ly."
+        )
 
     if USE_STATEMENT_RE.search(normalized):
         normalized = USE_STATEMENT_RE.sub("", normalized)
@@ -235,14 +302,16 @@ def ensure_database_exists(
     ddl_sql: str,
     seed_sql: str,
     expected_tables: list[str] | None = None,
+    schema_name: str = "dbo",
 ) -> None:
-    """Ensure target schema tables exist and are seeded (supports local 3-DB and cloud 1-DB)."""
+    """Ensure target schema tables exist and are seeded (supports local multi-DB and cloud 1-DB)."""
+    schema_lower = schema_name.lower()
     if is_cloud_mode():
         db_conn = get_connection(db_name, autocommit=True)
         try:
             cur = db_conn.cursor()
             cur.execute(
-                "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = 'dbo'"
+                f"SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND LOWER(TABLE_SCHEMA) = '{schema_lower}'"
             )
             existing_tables = {row[0].upper() for row in cur.fetchall()}
             cur.close()
@@ -254,9 +323,15 @@ def ensure_database_exists(
                 else (not expected_upper.issubset(existing_tables))
             )
             if needs_build:
-                _drop_scoped_tables(db_conn, expected_tables or [])
-                execute_batches(db_conn, ddl_sql)
-                execute_batches(db_conn, seed_sql)
+                if schema_lower != "dbo":
+                    ensure_schema_principal(db_conn, schema_name)
+                _drop_scoped_tables(db_conn, expected_tables or [], schema_name=schema_name)
+                imp = impersonate_schema_if_needed(db_conn, schema_name)
+                try:
+                    execute_batches(db_conn, ddl_sql)
+                    execute_batches(db_conn, seed_sql)
+                finally:
+                    revert_impersonation(db_conn, imp)
         finally:
             db_conn.close()
         return
@@ -279,7 +354,7 @@ def ensure_database_exists(
     try:
         cur = db_conn.cursor()
         cur.execute(
-            "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = 'dbo'"
+            f"SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND LOWER(TABLE_SCHEMA) = '{schema_lower}'"
         )
         existing_tables = {row[0].upper() for row in cur.fetchall()}
         cur.close()
@@ -291,42 +366,55 @@ def ensure_database_exists(
                 needs_build = True
 
         if needs_build:
-            _drop_all_user_objects(db_conn)
-            execute_batches(db_conn, ddl_sql)
-            execute_batches(db_conn, seed_sql)
+            if schema_lower == "dbo":
+                _drop_all_user_objects(db_conn)
+            else:
+                ensure_schema_principal(db_conn, schema_name)
+                _drop_scoped_tables(db_conn, expected_tables or [], schema_name=schema_name)
+            imp = impersonate_schema_if_needed(db_conn, schema_name)
+            try:
+                execute_batches(db_conn, ddl_sql)
+                execute_batches(db_conn, seed_sql)
+            finally:
+                revert_impersonation(db_conn, imp)
     finally:
         db_conn.close()
 
 
-def _drop_scoped_tables(conn: Any, target_tables: list[str]) -> None:
-    """Drop only tables (and their FKs/triggers/checks) belonging to a specific dataset."""
+def _drop_scoped_tables(
+    conn: Any,
+    target_tables: list[str],
+    schema_name: str = "dbo",
+) -> None:
+    """Drop only tables (and their FKs/triggers/checks) belonging to a specific dataset/schema."""
     if not target_tables:
         return
+    schema_lower = schema_name.lower()
     allowed = {t.upper() for t in target_tables}
-    drop_custom_triggers_and_checks(conn, target_tables)
+    drop_custom_triggers_and_checks(conn, target_tables, schema_name=schema_name)
     cur = conn.cursor()
     try:
         cur.execute(
-            """
+            f"""
             SELECT OBJECT_SCHEMA_NAME(fk.parent_object_id) AS schema_name,
                    OBJECT_NAME(fk.parent_object_id) AS parent_table,
                    OBJECT_NAME(fk.referenced_object_id) AS ref_table,
                    fk.name
             FROM sys.foreign_keys fk
-            WHERE OBJECT_SCHEMA_NAME(fk.parent_object_id) = 'dbo'
+            WHERE LOWER(OBJECT_SCHEMA_NAME(fk.parent_object_id)) = '{schema_lower}'
             """
         )
-        for schema_name, parent_table, ref_table, fk_name in cur.fetchall():
+        for row_schema, parent_table, ref_table, fk_name in cur.fetchall():
             if (parent_table or "").upper() in allowed or (ref_table or "").upper() in allowed:
-                schema = schema_name or "dbo"
+                schema = row_schema or schema_name
                 cur.execute(
                     f"ALTER TABLE [{schema}].[{parent_table}] DROP CONSTRAINT [{fk_name}]"
                 )
 
         cur.execute(
-            "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_SCHEMA = 'dbo'"
+            f"SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND LOWER(TABLE_SCHEMA) = '{schema_lower}'"
         )
-        existing = {(r[1] or "").upper(): (r[0] or "dbo", r[1]) for r in cur.fetchall()}
+        existing = {(r[1] or "").upper(): (r[0] or schema_name, r[1]) for r in cur.fetchall()}
         for tbl in target_tables:
             found = existing.get(tbl.upper())
             if found:
@@ -365,8 +453,10 @@ def _drop_all_user_objects(conn: Any) -> None:
 def drop_custom_triggers_and_checks(
     conn: Any,
     table_names: list[str] | None = None,
+    schema_name: str = "dbo",
 ) -> None:
-    """Remove user triggers and CHECK constraints (scoped to table_names when given)."""
+    """Remove user triggers and CHECK constraints (scoped to schema_name and table_names when given)."""
+    schema_lower = schema_name.lower()
     allowed = {t.upper() for t in table_names} if table_names is not None else None
     cur = conn.cursor()
     try:
@@ -380,15 +470,16 @@ def drop_custom_triggers_and_checks(
             WHERE t.is_ms_shipped = 0
             """
         )
-        for trg_name, parent_class, schema_name, table_name in cur.fetchall():
+        for trg_name, parent_class, row_schema, table_name in cur.fetchall():
             if parent_class == 0:
                 if allowed is None and not is_cloud_mode():
                     cur.execute(f"DROP TRIGGER [{trg_name}] ON DATABASE")
             else:
-                if (schema_name or "dbo").lower() == "dbo" and (
+                effective_schema = row_schema or "dbo"
+                if effective_schema.lower() == schema_lower and (
                     allowed is None or (table_name or "").upper() in allowed
                 ):
-                    cur.execute(f"DROP TRIGGER [dbo].[{trg_name}]")
+                    cur.execute(f"DROP TRIGGER [{effective_schema}].[{trg_name}]")
 
         cur.execute(
             """
@@ -399,12 +490,13 @@ def drop_custom_triggers_and_checks(
             WHERE is_ms_shipped = 0
             """
         )
-        for schema_name, table_name, chk_name in cur.fetchall():
-            if (schema_name or "dbo").lower() == "dbo" and (
+        for row_schema, table_name, chk_name in cur.fetchall():
+            effective_schema = row_schema or "dbo"
+            if effective_schema.lower() == schema_lower and (
                 allowed is None or (table_name or "").upper() in allowed
             ):
                 cur.execute(
-                    f"ALTER TABLE [dbo].[{table_name}] DROP CONSTRAINT [{chk_name}]"
+                    f"ALTER TABLE [{effective_schema}].[{table_name}] DROP CONSTRAINT [{chk_name}]"
                 )
     finally:
         cur.close()
@@ -414,6 +506,7 @@ def reset_database_data(
     db_name: str,
     tables_delete_order: list[str],
     seed_sql: str,
+    schema_name: str = "dbo",
 ) -> None:
     """Drop custom checks/triggers for the dataset, wipe its rows, and re-seed."""
     if not is_cloud_mode() and not db_name.startswith("UIT_PRACTICE_"):
@@ -421,14 +514,22 @@ def reset_database_data(
 
     conn = get_connection(db_name, autocommit=True)
     try:
-        drop_custom_triggers_and_checks(conn, tables_delete_order)
+        drop_custom_triggers_and_checks(conn, tables_delete_order, schema_name=schema_name)
         cur = conn.cursor()
         try:
             for table_name in tables_delete_order:
-                cur.execute(f"DELETE FROM [{table_name}]")
+                cur.execute(f"DELETE FROM [{schema_name}].[{table_name}]")
         finally:
             cur.close()
-        execute_batches(conn, seed_sql)
+        if schema_name.lower() != "dbo":
+            ensure_schema_principal(conn, schema_name)
+            imp = impersonate_schema_if_needed(conn, schema_name)
+            try:
+                execute_batches(conn, seed_sql)
+            finally:
+                revert_impersonation(conn, imp)
+        else:
+            execute_batches(conn, seed_sql)
     finally:
         conn.close()
 

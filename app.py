@@ -17,6 +17,7 @@ from datasets import DATASETS
 from db import (
     ensure_database_exists,
     get_connection,
+    get_dataset_schema,
     is_cloud_configured,
     is_cloud_mode,
     is_vercel_env,
@@ -42,6 +43,7 @@ def init_all_practice_databases() -> None:
             ds.DDL_SQL,
             ds.SEED_SQL,
             expected_tables=ds.TABLES_DELETE_ORDER,
+            schema_name=get_dataset_schema(ds),
         )
 
 
@@ -193,6 +195,7 @@ def api_schema(db_key: str) -> dict[str, Any]:
 
     try:
         ensure_initialized()
+        schema_name = get_dataset_schema(ds)
         conn = get_connection(ds.DB_NAME, autocommit=True)
         tables_data: list[dict[str, Any]] = []
         try:
@@ -200,7 +203,7 @@ def api_schema(db_key: str) -> dict[str, Any]:
             try:
                 for meta in ds.SCHEMA_META:
                     tbl = meta["table"]
-                    cur.execute(f"SELECT TOP 100 * FROM [{tbl}]")
+                    cur.execute(f"SELECT TOP 100 * FROM [{schema_name}].[{tbl}]")
                     cols = [c[0] for c in cur.description]
                     rows = [[serialize_value(v) for v in r] for r in cur.fetchall()]
                     tables_data.append(
@@ -249,7 +252,12 @@ def api_reset(db_key: str) -> dict[str, Any]:
         }
 
     ensure_initialized()
-    reset_database_data(ds.DB_NAME, ds.TABLES_DELETE_ORDER, ds.SEED_SQL)
+    reset_database_data(
+        ds.DB_NAME,
+        ds.TABLES_DELETE_ORDER,
+        ds.SEED_SQL,
+        schema_name=get_dataset_schema(ds),
+    )
     return {
         "ok": True,
         "message": f"Đã khôi phục dữ liệu mẫu gốc cho {ds.TITLE}.",

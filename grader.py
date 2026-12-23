@@ -15,11 +15,15 @@ from db import (
     drop_custom_triggers_and_checks,
     execute_batches,
     get_connection,
+    get_dataset_schema,
+    impersonate_schema_if_needed,
     is_cloud_configured,
     is_cloud_mode,
     is_vercel_env,
     reset_database_data,
+    revert_impersonation,
     sanitize_student_sql,
+    schema_user_name,
     serialize_value,
     split_sql_batches,
 )
@@ -98,6 +102,7 @@ def _execute_select_in_rollback(
     db_name: str,
     sql: str,
     max_rows: int = 500,
+    schema_name: str = "dbo",
 ) -> tuple[list[str] | None, list[list[Any]], bool, float]:
     """Run SQL inside a rolled-back transaction and return the last result set."""
     conn = get_connection(db_name, autocommit=False)
@@ -105,10 +110,16 @@ def _execute_select_in_rollback(
     columns: list[str] | None = None
     rows: list[list[Any]] = []
     truncated = False
+    imp = False
 
     try:
         cur = conn.cursor()
         try:
+            if schema_name.lower() != "dbo":
+                cur.execute(f"EXECUTE AS USER = '{schema_user_name(schema_name)}'")
+                while cur.nextset():
+                    pass
+                imp = True
             for batch in split_sql_batches(sql):
                 cur.execute(batch)
                 while True:
@@ -128,6 +139,7 @@ def _execute_select_in_rollback(
             conn.rollback()
         except Exception:
             pass
+        revert_impersonation(conn, imp)
         conn.close()
 
     duration_ms = round((time.perf_counter() - start) * 1000, 1)
@@ -147,9 +159,12 @@ def run_preview_query(
     if (is_vercel_env() or is_cloud_mode()) and not is_cloud_configured():
         return {"ok": False, "error": _CLOUD_SETUP_MSG, "warnings": []}
 
+    schema_name = get_dataset_schema(dataset)
     is_ddl = question_type == "ddl"
     try:
-        cleaned_sql, warnings = sanitize_student_sql(sql, allow_create_db=is_ddl)
+        cleaned_sql, warnings = sanitize_student_sql(
+            sql, allow_create_db=is_ddl, strip_dbo_prefix=(schema_name != "dbo")
+        )
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "warnings": []}
 
@@ -170,7 +185,7 @@ def run_preview_query(
 
     try:
         columns, rows, truncated, duration_ms = _execute_select_in_rollback(
-            dataset.DB_NAME, cleaned_sql
+            dataset.DB_NAME, cleaned_sql, schema_name=schema_name
         )
     except DB_ERRORS as exc:
         return {
@@ -235,9 +250,10 @@ def grade_question(exam_id: str, question_id: str, sql: str) -> dict[str, Any]:
             "test_cases": [],
         }
 
+    schema_name = get_dataset_schema(dataset)
     try:
         cleaned_sql, warnings = sanitize_student_sql(
-            sql, allow_create_db=(q_type == "ddl")
+            sql, allow_create_db=(q_type == "ddl"), strip_dbo_prefix=(schema_name != "dbo")
         )
     except ValueError as exc:
         return {
@@ -311,9 +327,10 @@ def _grade_select(
     warnings: list[str],
 ) -> dict[str, Any]:
     max_score = float(question["points"])
+    schema_name = get_dataset_schema(dataset)
     try:
         student_cols, student_rows, _, duration_ms = _execute_select_in_rollback(
-            dataset.DB_NAME, cleaned_sql, max_rows=1000
+            dataset.DB_NAME, cleaned_sql, max_rows=1000, schema_name=schema_name
         )
     except DB_ERRORS as exc:
         return {
@@ -338,7 +355,7 @@ def _grade_select(
         }
 
     expected_cols, expected_rows, _, _ = _execute_select_in_rollback(
-        dataset.DB_NAME, question["solution"], max_rows=1000
+        dataset.DB_NAME, question["solution"], max_rows=1000, schema_name=schema_name
     )
     assert expected_cols is not None
 
@@ -412,7 +429,9 @@ def _grade_select(
 def _snapshot_checks(
     conn: Any,
     table_names: list[str] | None = None,
+    schema_name: str = "dbo",
 ) -> set[tuple[str, str, str]]:
+    schema_lower = schema_name.lower()
     allowed = {t.upper() for t in table_names} if table_names is not None else None
     cur = conn.cursor()
     try:
@@ -428,7 +447,7 @@ def _snapshot_checks(
         return {
             (r[0] or "dbo", r[1], r[2])
             for r in cur.fetchall()
-            if (r[0] or "dbo").lower() == "dbo"
+            if (r[0] or "dbo").lower() == schema_lower
             and (allowed is None or (r[1] or "").upper() in allowed)
         }
     finally:
@@ -443,13 +462,15 @@ def _grade_check(
 ) -> dict[str, Any]:
     max_score = float(question["points"])
     target_table = question["target_table"]
+    schema_name = get_dataset_schema(dataset)
     start = time.perf_counter()
 
     conn = get_connection(dataset.DB_NAME, autocommit=True)
     try:
-        drop_custom_triggers_and_checks(conn, dataset.TABLES_DELETE_ORDER)
-        before_checks = _snapshot_checks(conn, dataset.TABLES_DELETE_ORDER)
+        drop_custom_triggers_and_checks(conn, dataset.TABLES_DELETE_ORDER, schema_name=schema_name)
+        before_checks = _snapshot_checks(conn, dataset.TABLES_DELETE_ORDER, schema_name=schema_name)
 
+        imp = impersonate_schema_if_needed(conn, schema_name)
         try:
             execute_batches(conn, cleaned_sql)
         except DB_ERRORS as exc:
@@ -462,8 +483,10 @@ def _grade_check(
                 "warnings": warnings,
                 "test_cases": [],
             }
+        finally:
+            revert_impersonation(conn, imp)
 
-        after_checks = _snapshot_checks(conn, dataset.TABLES_DELETE_ORDER)
+        after_checks = _snapshot_checks(conn, dataset.TABLES_DELETE_ORDER, schema_name=schema_name)
         new_checks = after_checks - before_checks
         target_checks = [c for c in new_checks if c[1].upper() == target_table.upper()]
 
@@ -502,8 +525,14 @@ def _grade_check(
             test_conn = get_connection(dataset.DB_NAME, autocommit=False)
             ok = False
             detail = None
+            vt_imp = False
             try:
                 cur = test_conn.cursor()
+                if schema_name.lower() != "dbo":
+                    cur.execute(f"EXECUTE AS USER = '{schema_user_name(schema_name)}'")
+                    while cur.nextset():
+                        pass
+                    vt_imp = True
                 cur.execute(vt["sql"])
                 cur.close()
                 ok = True
@@ -515,6 +544,7 @@ def _grade_check(
                     test_conn.rollback()
                 except Exception:
                     pass
+                revert_impersonation(test_conn, vt_imp)
                 test_conn.close()
 
             if not ok:
@@ -526,8 +556,14 @@ def _grade_check(
             test_conn = get_connection(dataset.DB_NAME, autocommit=False)
             ok = False
             detail = None
+            it_imp = False
             try:
                 cur = test_conn.cursor()
+                if schema_name.lower() != "dbo":
+                    cur.execute(f"EXECUTE AS USER = '{schema_user_name(schema_name)}'")
+                    while cur.nextset():
+                        pass
+                    it_imp = True
                 cur.execute(it["sql"])
                 cur.close()
                 ok = False
@@ -539,6 +575,7 @@ def _grade_check(
                     test_conn.rollback()
                 except Exception:
                     pass
+                revert_impersonation(test_conn, it_imp)
                 test_conn.close()
 
             if not ok:
@@ -561,7 +598,7 @@ def _grade_check(
         }
     finally:
         try:
-            drop_custom_triggers_and_checks(conn, dataset.TABLES_DELETE_ORDER)
+            drop_custom_triggers_and_checks(conn, dataset.TABLES_DELETE_ORDER, schema_name=schema_name)
         finally:
             conn.close()
 
@@ -569,7 +606,9 @@ def _grade_check(
 def _snapshot_triggers(
     conn: Any,
     table_names: list[str] | None = None,
+    schema_name: str = "dbo",
 ) -> dict[str, dict[str, Any]]:
+    schema_lower = schema_name.lower()
     allowed = {t.upper() for t in table_names} if table_names is not None else None
     cur = conn.cursor()
     try:
@@ -586,8 +625,8 @@ def _snapshot_triggers(
             """
         )
         triggers: dict[str, dict[str, Any]] = {}
-        for trg_name, schema_name, table_name, event_desc in cur.fetchall():
-            if (schema_name or "dbo").lower() != "dbo":
+        for trg_name, row_schema, table_name, event_desc in cur.fetchall():
+            if (row_schema or "dbo").lower() != schema_lower:
                 continue
             if allowed is not None and (table_name or "").upper() not in allowed:
                 continue
@@ -595,7 +634,7 @@ def _snapshot_triggers(
                 trg_name,
                 {
                     "name": trg_name,
-                    "schema": schema_name or "dbo",
+                    "schema": row_schema or "dbo",
                     "table": table_name or "",
                     "events": set(),
                 },
@@ -644,6 +683,7 @@ def _grade_trigger(
 ) -> dict[str, Any]:
     max_score = float(question["points"])
     target_table = question["target_table"]
+    schema_name = get_dataset_schema(dataset)
     raw_events = question.get("expected_events")
     if raw_events:
         required_events = [e.upper() for e in raw_events]
@@ -655,8 +695,9 @@ def _grade_trigger(
 
     conn = get_connection(dataset.DB_NAME, autocommit=True)
     try:
-        drop_custom_triggers_and_checks(conn, dataset.TABLES_DELETE_ORDER)
+        drop_custom_triggers_and_checks(conn, dataset.TABLES_DELETE_ORDER, schema_name=schema_name)
 
+        imp = impersonate_schema_if_needed(conn, schema_name)
         try:
             execute_batches(conn, cleaned_sql)
         except DB_ERRORS as exc:
@@ -669,8 +710,10 @@ def _grade_trigger(
                 "warnings": warnings,
                 "test_cases": [],
             }
+        finally:
+            revert_impersonation(conn, imp)
 
-        triggers = _snapshot_triggers(conn, dataset.TABLES_DELETE_ORDER)
+        triggers = _snapshot_triggers(conn, dataset.TABLES_DELETE_ORDER, schema_name=schema_name)
         if not triggers:
             return {
                 "passed": False,
@@ -727,12 +770,16 @@ def _grade_trigger(
         all_passed = True
 
         mode = question["mode"]
-        if mode == "aggregate_sync":
-            all_passed = _run_aggregate_tests(conn, question, test_cases)
-        elif mode == "calc_or_validate":
-            all_passed = _run_calc_or_validate_tests(conn, question, test_cases)
-        elif mode == "validate_only":
-            all_passed = _run_validate_only_tests(conn, question, test_cases)
+        imp = impersonate_schema_if_needed(conn, schema_name)
+        try:
+            if mode == "aggregate_sync":
+                all_passed = _run_aggregate_tests(conn, question, test_cases)
+            elif mode == "calc_or_validate":
+                all_passed = _run_calc_or_validate_tests(conn, question, test_cases)
+            elif mode == "validate_only":
+                all_passed = _run_validate_only_tests(conn, question, test_cases)
+        finally:
+            revert_impersonation(conn, imp)
 
         duration_ms = round((time.perf_counter() - start) * 1000, 1)
         return {
@@ -751,7 +798,12 @@ def _grade_trigger(
     finally:
         conn.close()
         # Always restore clean seed state and remove student triggers
-        reset_database_data(dataset.DB_NAME, dataset.TABLES_DELETE_ORDER, dataset.SEED_SQL)
+        reset_database_data(
+            dataset.DB_NAME,
+            dataset.TABLES_DELETE_ORDER,
+            dataset.SEED_SQL,
+            schema_name=schema_name,
+        )
 
 
 def _run_aggregate_tests(

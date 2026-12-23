@@ -546,6 +546,7 @@ async function loadExams() {
     qlsc: { label: "Quản lý sửa chữa ô tô (QLSC — Bộ đề luyện)", items: [] },
     qltv: { label: "Quản lý thư viện (QLTV — Trigger & Chặn điểm)", items: [] },
     qldt: { label: "Quản lý đào tạo & thi cử (QLDT — Nâng cao chuẩn QLGV)", items: [] },
+    qlks: { label: "Quản lý đặt phòng khách sạn (QLKS — Đề test mẫu)", items: [] },
   };
   for (const ex of state.exams) {
     (groups[ex.db_key]?.items || groups.qlsc.items).push(ex);
