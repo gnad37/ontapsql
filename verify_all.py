@@ -62,9 +62,9 @@ def assert_no_leaked_ddl_sandboxes() -> None:
         assert not users, f"Leaked ddl_u_* users in {ds.DB_NAME}: {users}"
 
 
-def assert_all_109_pass() -> None:
-    print("=== 1. Testing ALL 109 Reference Solutions (11x9 + 1x10 questions) ===")
-    assert len(ALL_EXAMS) == 12, f"Expected 12 exams, got {len(ALL_EXAMS)}"
+def assert_all_127_pass() -> None:
+    print("=== 1. Testing ALL 127 Reference Solutions (13x9 + 1x10 questions) ===")
+    assert len(ALL_EXAMS) == 14, f"Expected 14 exams, got {len(ALL_EXAMS)}"
     total_q = 0
     for exam in ALL_EXAMS:
         exam_score = 0.0
@@ -91,7 +91,7 @@ def assert_all_109_pass() -> None:
             exam_score += res["score"]
         assert abs(exam_score - 10.0) < 1e-6, f"{exam['id']} score = {exam_score}"
         print(f"  => {exam['id']} TOTAL SCORE: {exam_score:.1f} / 10.0\n")
-    assert total_q == 109, f"Expected 109 questions, got {total_q}"
+    assert total_q == 127, f"Expected 127 questions, got {total_q}"
     assert_no_leaked_ddl_sandboxes()
 
 
@@ -776,6 +776,81 @@ def assert_negative_regressions() -> None:
     assert prev_qlks_pt["ok"] is False, f"qlks schema leaked dbo.PHONGTRO: {prev_qlks_pt}"
     print("  [OK] Verified qlks schema isolation (reads qlks.DICHVU Spa, blocks PHONGTRO)")
 
+    # 4 targeted regressions for ĐỀ 702 & ĐỀ 703
+    trap_702_q23_block_unpaid = """
+    CREATE TRIGGER TRG_BAD_702_23
+    ON THANHTOAN
+    FOR INSERT, UPDATE
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+            FROM inserted i
+            JOIN DATPHONG dp ON i.MaDatPhong = dp.MaDatPhong
+            WHERE i.NgayThanhToan < dp.NgayDat OR dp.TrangThai = N'Đã hủy'
+        )
+        BEGIN
+            RAISERROR(N'Lỗi thanh toán', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qlks_702", "2.3", trap_702_q23_block_unpaid)
+    assert not r["passed"], "Blocking unpaid record on cancelled DP005 should fail qlks_702 2.3!"
+    print("  [OK] Caught false-blocking unpaid cancelled booking in qlks_702 2.3")
+
+    trap_702_q35_missing_outer = """
+    SELECT p.MaPH, p.LoaiPhong
+    FROM PHONG p
+    JOIN DATPHONG dp ON p.MaPH = dp.MaPH
+    JOIN CTDICHVU ct ON dp.MaDatPhong = ct.MaDatPhong
+    JOIN DICHVU dv ON ct.MaDV = dv.MaDV
+    WHERE dp.TrangThai = N'Đã xác nhận'
+    GROUP BY p.MaPH, p.LoaiPhong
+    HAVING COUNT(DISTINCT dv.MaDV) = (SELECT COUNT(*) FROM DICHVU WHERE DonGia >= 300000);
+    """
+    r = grade_question("qlks_702", "3.5", trap_702_q35_missing_outer)
+    assert not r["passed"], "Missing outer DonGia >= 300000 should leak PH001 and fail qlks_702 3.5!"
+    print("  [OK] Caught missing outer DonGia >= 300000 leaking PH001 in qlks_702 3.5")
+
+    trap_703_q23_no_null = """
+    CREATE TRIGGER TRG_BAD_703_23
+    ON CTDICHVU
+    FOR INSERT, UPDATE
+    AS
+    BEGIN
+        IF EXISTS (
+            SELECT 1
+            FROM inserted i
+            JOIN DICHVU dv ON i.MaDV = dv.MaDV
+            WHERE i.ThanhTien <> i.SoLuong * dv.DonGia
+        )
+        BEGIN
+            RAISERROR(N'Sai ThanhTien', 16, 1)
+            ROLLBACK TRANSACTION
+        END
+    END;
+    """
+    r = grade_question("qlks_703", "2.3", trap_703_q23_no_null)
+    assert not r["passed"], "Missing IS NULL check on ThanhTien should fail qlks_703 2.3!"
+    print("  [OK] Caught missing IS NULL check on ThanhTien in qlks_703 2.3")
+
+    trap_703_q32_inner = """
+    SELECT dv.MaDV, dv.TenDV, COUNT(DISTINCT dp.MaPH) AS SoPhongDung
+    FROM DICHVU dv
+    JOIN CTDICHVU ct ON dv.MaDV = ct.MaDV
+    JOIN DATPHONG dp ON ct.MaDatPhong = dp.MaDatPhong
+    JOIN THANHTOAN tt ON dp.MaDatPhong = tt.MaDatPhong
+    WHERE dp.TrangThai = N'Đã xác nhận'
+      AND tt.TTThanhToan = N'Đã thanh toán'
+      AND MONTH(dp.NgayDat) BETWEEN 1 AND 6
+      AND YEAR(dp.NgayDat) = 2025
+    GROUP BY dv.MaDV, dv.TenDV;
+    """
+    r = grade_question("qlks_703", "3.2", trap_703_q32_inner)
+    assert not r["passed"], "INNER JOIN dropping DV005 (0 rooms) should fail qlks_703 3.2!"
+    print("  [OK] Caught INNER JOIN dropping 0-count DV005 in qlks_703 3.2")
+
     assert_no_leaked_ddl_sandboxes()
     print("  [OK] Verified zero leaked ddl_* schemas or ddl_u_* users!\n")
 
@@ -868,7 +943,7 @@ def assert_vercel_and_cloud_compat() -> None:
             assert h["ok"] is False and h["needs_setup"] is True, h
 
             ex = client.get("/api/exams").json()
-            assert len(ex["exams"]) == 12
+            assert len(ex["exams"]) == 14
             assert all(
                 abs(e["total_points"] - 10.0) < 1e-6
                 and len(e["questions"]) == (10 if e["id"] == "qldt_601" else 9)
@@ -910,7 +985,7 @@ def main() -> int:
     before_personal = snapshot_personal_dbs()
     init_all_practice_databases()
 
-    assert_all_109_pass()
+    assert_all_127_pass()
     assert_validation_style_triggers_pass()
     assert_negative_regressions()
     assert_api_endpoints()

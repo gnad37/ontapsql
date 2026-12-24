@@ -1,4 +1,4 @@
-"""Registry of all 12 UIT-format SQL practice exams."""
+"""Registry of all 14 UIT-format SQL practice exams."""
 
 from .boss_exam import EXAMS_BOSS
 from .qldt_exams import EXAMS_QLDT
